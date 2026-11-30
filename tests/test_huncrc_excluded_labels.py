@@ -8,6 +8,7 @@ import pytest
 from ml.data.datasets.labels import (
     HG,
     LG,
+    REASONS,
     LabelConfig,
     assign_labels,
     labelled_tiles,
@@ -45,6 +46,19 @@ def labelled() -> pd.DataFrame:
     tiles = pd.DataFrame(rows, columns=columns).assign(**{HG: 0.0})
     tiles = pd.concat([tiles.assign(fold=0), tiles.assign(fold=1)], ignore_index=True)
     return assign_labels(tiles, TABLE, CONFIG)
+
+
+def test_excluded_tiles_reach_neither_training_nor_validation(
+    labelled: pd.DataFrame,
+) -> None:
+    excluded = labelled.index[labelled["label"] == -1]
+    assert set(labelled.loc[excluded, "reason"]) == set(REASONS)  # all rules covered
+
+    data = labelled_tiles(labelled)
+    for fold in (0, 1):
+        for part in (data[data["fold"] != fold], data[data["fold"] == fold]):
+            assert part["label"].tolist() == [1, 0, 0, 0]
+            assert not set(part.index) & set(excluded)
 
 
 @pytest.mark.parametrize(

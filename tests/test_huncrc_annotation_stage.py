@@ -5,8 +5,11 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from hydra import compose, initialize_config_dir
+from hydra.utils import instantiate
+from omegaconf import MissingMandatoryValue, OmegaConf
 
-from ml.data.datasets.labels import HG, LG
+from ml.data.datasets.labels import HG, LG, LabelConfig
 from preprocessing.annotation_coverage import (
     annotate_slide,
     annotation_flags,
@@ -16,6 +19,7 @@ from preprocessing.annotation_coverage import (
 )
 
 
+CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 SPLITS = {"001": "train", "010": "test_preliminary", "020": "test_final"}
 
 
@@ -116,3 +120,30 @@ def test_non_polygon_item_is_rejected(tmp_path: Path) -> None:
         check_squares(path)
     assert "007.json" in str(error.value)
     assert "'circle'" in str(error.value)
+
+
+def test_configs() -> None:
+    with initialize_config_dir(str(CONFIGS), version_base=None):
+        config = compose(
+            "preprocessing",
+            [
+                "+preprocessing=annotation_coverage",
+                "+experiment=preprocessing/annotation_coverage/huncrc",
+            ],
+        )
+        labels = instantiate(compose("labels/huncrc").labels)
+    # the data locations are configuration, never defaults
+    for key in ("dataset.mlflow_uris.tiling", "dataset.annot_path"):
+        with pytest.raises(MissingMandatoryValue):
+            OmegaConf.select(config, key, throw_on_missing=True)
+    assert config.section_eps_strides == 2
+    assert "test_final" not in OmegaConf.to_yaml(config.dataset)
+
+    assert isinstance(labels, LabelConfig)
+    assert labels.min_coverage == 0.0
+    assert set(labels.exclude_slides) == {"043", "135", "140"}
+    assert dict(labels.negative_sections) == {
+        "negative": "all",
+        "non_neoplastic_lesion": "annotated",
+    }
+    assert labels.within_slide_negatives and labels.exclude_carcinoma

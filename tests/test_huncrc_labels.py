@@ -170,7 +170,8 @@ def test_load_tiles_refuses_split_columns(table: pd.DataFrame, tmp_path: Path) -
 def _label(
     table: pd.DataFrame, rows: list[tuple[str, float, float]], **cfg: Any
 ) -> pd.DataFrame:
-    return assign_labels(attach_split(_tiles(rows), table), table, LabelConfig(**cfg))
+    tiles = _tiles(rows).assign(annotated_section=False)
+    return assign_labels(attach_split(tiles, table), table, LabelConfig(**cfg))
 
 
 def test_default_exclusions_and_serrated(table: pd.DataFrame) -> None:
@@ -193,14 +194,14 @@ def test_rules_default(table: pd.DataFrame) -> None:
             ("003", 0.0, 0.01),  # HG on CRC slide -> pos
             ("002", 0.0, 0.0),  # negative slide -> neg
             ("002", 0.2, 0.0),  # LG on a safe slide -> pos (coverage wins)
-            ("010", 0.0, 0.0),  # hyperplastic, test_prelim -> neg
+            ("010", 0.0, 0.0),  # non-neoplastic, outside the section -> unknown
             ("043", 0.9, 0.0),  # excluded slide, even with LG
             ("043", 0.0, 0.0),  # excluded slide
             ("140", 0.0, 0.0),  # excluded slide
             ("135", 0.0, 0.0),  # excluded (serrated)
         ],
     )
-    assert out["label"].tolist() == [1, -1, -1, 1, 0, 1, 0, -1, -1, -1, -1]
+    assert out["label"].tolist() == [1, -1, -1, 1, 0, 1, -1, -1, -1, -1, -1]
     assert out["reason"].tolist() == [
         None,
         "not_safe_slide",
@@ -208,7 +209,7 @@ def test_rules_default(table: pd.DataFrame) -> None:
         None,
         None,
         None,
-        None,
+        "unannotated_section",
         "excluded_slide",
         "excluded_slide",
         "excluded_slide",
@@ -303,7 +304,7 @@ def test_shards_drop_test_final_rows(table: pd.DataFrame, tmp_path: Path) -> Non
     )
     assert "h020" not in set(out["slide_id"])
     assert sorted(out["name"]) == ["001", "002", "003", "010"]
-    labelled = assign_labels(out, table)
+    labelled = assign_labels(out.assign(annotated_section=True), table)
     assert "020" not in set(labelled["name"])
 
 

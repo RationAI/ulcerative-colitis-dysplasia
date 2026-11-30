@@ -7,8 +7,8 @@ guard; its functions are re-exported here. A tile's coverage is
 ``preprocessing.annotation_coverage``.
 """
 
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
@@ -41,6 +41,7 @@ __all__ = [
 
 STRICT_NORMAL = "strict_normal"
 CARCINOMA = "carcinoma"
+ANNOTATED_SECTION = "annotated_section"
 
 LABEL_POSITIVE = 1
 LABEL_NEGATIVE = 0
@@ -54,6 +55,7 @@ OUTCOMES = (
     (LABEL_EXCLUDED, "ambiguous_coverage", None),
     (LABEL_NEGATIVE, None, "safe_slide"),
     (LABEL_NEGATIVE, None, "positive_slide_normal"),
+    (LABEL_EXCLUDED, "unannotated_section", None),
     (LABEL_EXCLUDED, "not_safe_slide", None),
 )
 REASONS = tuple(reason for _, reason, _ in OUTCOMES if reason)
@@ -68,7 +70,8 @@ class LabelConfig:
             coverage is at least this and above zero.
         exclude_slides: Slides that are never labelled.
         exclude_serrated: Also exclude slides with a serrated polyp type.
-        safe_categories: Slide categories whose zero-coverage tiles are negatives.
+        negative_sections: Slide categories whose zero-coverage tiles are
+            negatives, and from which sections: ``all`` or ``annotated``.
         within_slide_negatives: Strict-normal tiles of positive slides are negatives.
         exclude_carcinoma: Carcinoma tiles are never labelled.
     """
@@ -76,7 +79,12 @@ class LabelConfig:
     min_coverage: float = 0.0
     exclude_slides: Iterable[str] = ("043", "135", "140")
     exclude_serrated: bool = True
-    safe_categories: Iterable[str] = ("negative", "non_neoplastic_lesion")
+    negative_sections: Mapping[str, str] = field(
+        default_factory=lambda: {
+            "negative": "all",
+            "non_neoplastic_lesion": "annotated",
+        }
+    )
     within_slide_negatives: bool = False
     exclude_carcinoma: bool = False
 
@@ -85,6 +93,9 @@ class LabelConfig:
             raise ValueError(f"min_coverage must be in [0, 1], got {self.min_coverage}")
         for name in self.exclude_slides:
             check_slide_name(name)
+        unknown = set(self.negative_sections.values()) - {"all", "annotated"}
+        if unknown:
+            raise ValueError(f"negative_sections must be all/annotated, got {unknown}")
 
 
 def excluded_slide_names(slide_table: pd.DataFrame, config: LabelConfig) -> set[str]:
@@ -97,10 +108,16 @@ def excluded_slide_names(slide_table: pd.DataFrame, config: LabelConfig) -> set[
     return excluded
 
 
-def safe_slide_names(slide_table: pd.DataFrame, config: LabelConfig) -> set[str]:
-    """Slides that can give zero-coverage negatives."""
-    in_safe_category = slide_table["category"].isin(list(config.safe_categories))
-    safe = slide_table.loc[in_safe_category, "name"]
+def safe_slide_names(
+    slide_table: pd.DataFrame, config: LabelConfig, sections: str | None = None
+) -> set[str]:
+    """Slides that can give zero-coverage negatives, optionally of one section rule."""
+    categories = [
+        category
+        for category, rule in config.negative_sections.items()
+        if sections in (None, rule)
+    ]
+    safe = slide_table.loc[slide_table["category"].isin(categories), "name"]
     return set(safe) - excluded_slide_names(slide_table, config)
 
 
@@ -125,7 +142,8 @@ def assign_labels(
     Every tile is kept. Excluded tiles get label -1 and a ``reason``; use
     :func:`labelled_tiles` before training or validation. The first matching
     rule wins: excluded slide, carcinoma, positive, ambiguous coverage, negative
-    on a safe slide, strict normal on a positive slide, not a safe slide.
+    on a safe slide, strict normal on a positive slide, unannotated section,
+    not a safe slide.
     """
     config = config or LabelConfig()
     scores = pd.concat([_column(tiles, LG), _column(tiles, HG)], axis=1)
@@ -148,7 +166,9 @@ def assign_labels(
         raise ValueError("a strict-normal tile has LG/HG coverage")
     positive_slide = dysplasia.groupby(tiles["name"]).transform("any")
 
-    safe = on(safe_slide_names(slide_table, config))
+    by_section = on(safe_slide_names(slide_table, config, "annotated"))
+    in_section = _flag(tiles, ANNOTATED_SECTION) if by_section.any() else none
+    safe = on(safe_slide_names(slide_table, config, "all")) | (by_section & in_section)
 
     outcome = np.select(
         [
@@ -158,6 +178,7 @@ def assign_labels(
             dysplasia,
             safe,
             strict_normal & positive_slide,
+            by_section,
         ],
         range(len(OUTCOMES) - 1),
         default=len(OUTCOMES) - 1,
