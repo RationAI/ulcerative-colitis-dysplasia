@@ -29,6 +29,7 @@ from sklearn.cluster import DBSCAN
 from preprocessing.huncrc_tiles import (
     HG,
     LG,
+    check_splits,
     load_slide_table,
     load_tiles,
     split_slides,
@@ -253,6 +254,7 @@ def check_inputs(output_dir: Path, inputs: dict[str, Any]) -> None:
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
     dataset = config.dataset
+    check_splits(dataset.splits)
     output_dir = Path(config.output_dir)
     (output_dir / "tiles").mkdir(parents=True, exist_ok=True)
     check_inputs(

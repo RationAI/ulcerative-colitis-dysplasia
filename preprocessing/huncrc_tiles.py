@@ -62,15 +62,20 @@ def attach_split(tiles: pd.DataFrame, slide_table: pd.DataFrame) -> pd.DataFrame
     )
 
 
-def split_slides(slide_table: pd.DataFrame, splits: Iterable[str]) -> pd.DataFrame:
-    """Slides of ``splits``; every read of tiles or annotations starts here.
+def check_splits(splits: Iterable[str]) -> None:
+    """The only test_final guard; call it before any download.
 
     Raises:
         PermissionError: If ``splits`` contains test_final.
     """
-    splits = set(splits)
-    if splits & FORBIDDEN_SPLITS:
+    if FORBIDDEN_SPLITS & set(splits):
         raise PermissionError("test_final must not be read")
+
+
+def split_slides(slide_table: pd.DataFrame, splits: Iterable[str]) -> pd.DataFrame:
+    """Slides of ``splits``; every read of tiles or annotations starts here."""
+    splits = set(splits)
+    check_splits(splits)
     if unknown := splits - set(slide_table["split"]):
         raise ValueError(f"unknown splits: {unknown}")
     return slide_table[slide_table["split"].isin(splits)].sort_values("name")

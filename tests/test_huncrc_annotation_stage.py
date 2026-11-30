@@ -1,6 +1,9 @@
 """The annotation_coverage stage: inputs, guards and configs."""
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -76,6 +79,53 @@ def test_stage_never_opens_test_final(tiling: Path) -> None:
 def test_stage_refuses_test_final(tiling: Path) -> None:
     with pytest.raises(PermissionError):
         slide_items(tiling, tiling / "slides.csv", ["train", "test_final"], set())
+
+
+def _run_stage(
+    tiling: Path, uri: Path, splits: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the real stage (Hydra, Ray, MLflow) with a local MLflow database."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MLFLOW_")}
+    env |= {
+        "MLFLOW_TRACKING_URI": f"sqlite:///{tiling / 'mlflow.db'}",
+        "PYTHONPATH": str(CONFIGS.parent),
+    }
+    command = [
+        *(sys.executable, "-m", "preprocessing.annotation_coverage"),
+        "+experiment=preprocessing/annotation_coverage/huncrc",
+        f"dataset.mlflow_uris.tiling={uri}",
+        f"dataset.annot_path={tiling / 'annotations'}",
+        f"dataset.slide_csv={tiling / 'slides.csv'}",
+        f"dataset.splits={splits}",
+        f"output_dir={tiling / 'out'}",
+        "metadata.experiment_name=test",
+    ]
+    return subprocess.run(
+        command, cwd=tiling, env=env, check=False, capture_output=True, text=True
+    )
+
+
+def test_stage_refuses_test_final_before_any_download(tiling: Path) -> None:
+    # the tiling does not exist, so a download would fail with another error
+    result = _run_stage(tiling, tiling / "missing", "[train,test_final]")
+    assert result.returncode == 1
+    assert "PermissionError: test_final must not be read" in result.stderr
+    assert not (tiling / "out").exists()  # created before the download
+
+
+def test_no_test_final_row_reaches_the_stage_output(tiling: Path) -> None:
+    # the shard is mixed; with this file a leaked slide would not just crash
+    (tiling / "annotations" / "020.json").write_text(
+        json.dumps({"items": [_item(LG, 0, 896)]})
+    )
+    result = _run_stage(tiling, tiling, "[train,test_preliminary]")
+    assert result.returncode == 0, result.stderr
+
+    logged = sorted(tiling.glob("**/annotation_coverage/*"))
+    for files in (sorted((tiling / "out" / "tiles").iterdir()), logged):
+        assert [path.name for path in files] == ["001.parquet", "010.parquet"]
+        rows = pd.concat([pd.read_parquet(path) for path in files])
+        assert rows["slide_id"].tolist() == ["h001", "h001", "h010", "h010"]
 
 
 def test_stage_skips_finished_slides(tiling: Path) -> None:
