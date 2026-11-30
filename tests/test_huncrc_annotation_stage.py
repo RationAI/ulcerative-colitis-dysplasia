@@ -1,0 +1,118 @@
+"""The annotation_coverage stage: inputs, guards and configs."""
+
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from ml.data.datasets.labels import HG, LG
+from preprocessing.annotation_coverage import (
+    annotate_slide,
+    annotation_flags,
+    check_inputs,
+    check_squares,
+    slide_items,
+)
+
+
+SPLITS = {"001": "train", "010": "test_preliminary", "020": "test_final"}
+
+
+def _item(name: str, x0: int, x1: int) -> dict[str, object]:
+    corners = [[x0, 0], [x1, 0], [x1, 896], [x0, 896], [x0, 0]]
+    return {"name": name, "type": "polygon", "coordinates": corners}
+
+
+@pytest.fixture
+def tiling(tmp_path: Path) -> Path:
+    """One mixed shard; the annotation JSON of the test_final slide is missing."""
+    (tmp_path / "slides").mkdir()
+    (tmp_path / "tiles").mkdir()
+    (tmp_path / "annotations").mkdir()
+    slides = pd.DataFrame(
+        {
+            "id": [f"h{name}" for name in SPLITS],
+            "path": [f"/wsi/{name}.mrxs" for name in SPLITS],
+            "split": list(SPLITS.values()),
+            "fold": [0.0, None, None],
+            "tile_extent_x": 224,
+            "stride_x": 112,
+            "downsample": 4.0,
+        }
+    )
+    slides.to_parquet(tmp_path / "slides" / "slides.parquet")
+    csv = {"slideID": list(SPLITS), "CATEGORY": "adenoma", "Polyp type": "tubular"}
+    pd.DataFrame(csv).to_csv(tmp_path / "slides.csv", index=False)
+
+    # LG covers the central half [224, 672] of the first tile only
+    tiles = [
+        pd.DataFrame({"slide_id": f"h{name}", "x": [0, 1000], "y": 0, LG: [1.0, 0.0]})
+        for name in SPLITS
+    ]
+    pd.concat(tiles).assign(**{HG: 0.0, "split": "train"}).to_parquet(
+        tmp_path / "tiles" / "tiles_0000.parquet"
+    )
+    for name in ("001", "010"):
+        items = {"items": [_item(LG, 0, 896)]}
+        (tmp_path / "annotations" / f"{name}.json").write_text(json.dumps(items))
+    return tmp_path
+
+
+def test_stage_never_opens_test_final(tiling: Path) -> None:
+    splits = ["train", "test_preliminary"]
+    items = slide_items(tiling, tiling / "slides.csv", splits, set())
+    assert [slide["name"] for slide, _ in items] == ["001", "010"]
+    for slide, tiles in items:
+        out = annotate_slide(slide, tiles, tiling / "annotations", 2)
+        assert set(out["slide_id"]) == {slide["id"]}
+        assert out["annotated_section"].tolist() == [True, False]
+
+
+def test_stage_refuses_test_final(tiling: Path) -> None:
+    with pytest.raises(PermissionError):
+        slide_items(tiling, tiling / "slides.csv", ["train", "test_final"], set())
+
+
+def test_stage_skips_finished_slides(tiling: Path) -> None:
+    splits = ["train", "test_preliminary"]
+    items = slide_items(tiling, tiling / "slides.csv", splits, {"001"})
+    assert [slide["name"] for slide, _ in items] == ["010"]
+
+
+@pytest.mark.parametrize("column", [LG, HG])
+def test_coverage_that_differs_from_the_tiling_fails(tiling: Path, column: str) -> None:
+    items = slide_items(tiling, tiling / "slides.csv", ["train"], set())
+    ((slide, tiles),) = items
+    tiles = tiles.assign(**{column: tiles[column] + 1e-12})
+    with pytest.raises(ValueError, match=f"001: {column} differs"):
+        annotate_slide(slide, tiles, tiling / "annotations", 2)
+
+
+def test_resume_with_other_inputs_is_refused(tmp_path: Path) -> None:
+    check_inputs(tmp_path, {"tiling": "a"})
+    check_inputs(tmp_path, {"tiling": "a"})
+    with pytest.raises(ValueError, match="other inputs"):
+        check_inputs(tmp_path, {"tiling": "b"})
+
+
+def test_dysplasia_only_in_the_ring_is_not_strict_normal(tmp_path: Path) -> None:
+    # tile [0, 896]: centre [224, 672] fully normal, LG only in the outer ring
+    path = tmp_path / "001.json"
+    items = [_item("normal", 0, 700), _item(LG, 700, 896)]
+    path.write_text(json.dumps({"items": items}))
+    flags = annotation_flags(path, [0], [0]).iloc[0]
+    assert flags[f"{LG}_half"] == 0.0 and flags[f"{LG}_full"] > 0.0
+    assert flags["normal"]
+    assert not flags["strict_normal"]
+
+
+def test_non_polygon_item_is_rejected(tmp_path: Path) -> None:
+    # EMPAIAParser.get_polygons() would silently skip the circle
+    circle = {"name": "normal", "type": "circle", "coordinates": [1, 1]}
+    path = tmp_path / "007.json"
+    path.write_text(json.dumps({"items": [_item("normal", 0, 5), circle]}))
+    with pytest.raises(ValueError, match="axis-aligned") as error:
+        check_squares(path)
+    assert "007.json" in str(error.value)
+    assert "'circle'" in str(error.value)

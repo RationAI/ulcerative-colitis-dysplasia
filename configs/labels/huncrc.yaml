@@ -1,0 +1,7 @@
+_target_: ml.data.datasets.labels.LabelConfig
+min_coverage: 0.0 # positive when coverage >= this and > 0
+exclude_slides: ["043", "135", "140"]
+exclude_serrated: true
+safe_categories: [negative, non_neoplastic_lesion]
+within_slide_negatives: true
+exclude_carcinoma: true
