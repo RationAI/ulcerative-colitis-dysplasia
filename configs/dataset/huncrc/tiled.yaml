@@ -1,0 +1,6 @@
+# Set both locations for the data freeze; test_final must not be listed.
+splits: [train, test_preliminary]
+annot_path: ???
+slide_csv: /mnt/data/Public/Public/colorectum/TCIA_HunCRC/slide_level_annotations.csv
+mlflow_uris:
+  tiling: ???
