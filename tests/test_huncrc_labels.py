@@ -19,6 +19,13 @@ from ml.data.datasets.labels import (
 )
 
 
+def _config(**rules: Any) -> LabelConfig:
+    """Both optional rules are off unless the test turns them on."""
+    return LabelConfig(
+        **{"within_slide_negatives": False, "exclude_carcinoma": False, **rules}
+    )
+
+
 def _slides() -> pd.DataFrame:
     rows = [
         # name, split, fold
@@ -171,14 +178,14 @@ def _label(
     table: pd.DataFrame, rows: list[tuple[str, float, float]], **cfg: Any
 ) -> pd.DataFrame:
     tiles = _tiles(rows).assign(annotated_section=False)
-    return assign_labels(attach_split(tiles, table), table, LabelConfig(**cfg))
+    return assign_labels(attach_split(tiles, table), table, _config(**cfg))
 
 
 def test_default_exclusions_and_serrated(table: pd.DataFrame) -> None:
     # 043 & 140 are in the safe categories but excluded -> not safe
-    assert safe_slide_names(table, LabelConfig()) == {"002", "010", "020"}
+    assert safe_slide_names(table, _config()) == {"002", "010", "020"}
     # serrated 135 excluded even when not listed explicitly
-    cfg = LabelConfig(exclude_slides=frozenset())
+    cfg = _config(exclude_slides=frozenset())
     out = _label(table, [("135", 0.5, 0)], exclude_slides=frozenset())
     assert out["reason"].tolist() == ["excluded_slide"]
     assert "043" in safe_slide_names(table, cfg)
@@ -268,9 +275,23 @@ def test_invalid_coverage(table: pd.DataFrame, lg: float, hg: float) -> None:
 
 def test_bad_config() -> None:
     with pytest.raises(ValueError):
-        LabelConfig(min_coverage=1.5)
+        _config(min_coverage=1.5)
     with pytest.raises(ValueError):
-        LabelConfig(exclude_slides=frozenset({"43"}))
+        _config(exclude_slides=frozenset({"43"}))
+
+
+def test_rules_have_no_silent_defaults(table: pd.DataFrame) -> None:
+    rules: dict[str, Any] = {
+        "within_slide_negatives": True,
+        "exclude_carcinoma": True,
+    }
+    LabelConfig(**rules)
+    for missing in rules:
+        with pytest.raises(TypeError, match=missing):
+            LabelConfig(**{k: v for k, v in rules.items() if k != missing})
+
+    with pytest.raises(TypeError, match="config"):
+        assign_labels(_tiles([("001", 0, 0)]), table)  # type: ignore[call-arg]
 
 
 def test_summarize(table: pd.DataFrame) -> None:
@@ -304,7 +325,7 @@ def test_shards_drop_test_final_rows(table: pd.DataFrame, tmp_path: Path) -> Non
     )
     assert "h020" not in set(out["slide_id"])
     assert sorted(out["name"]) == ["001", "002", "003", "010"]
-    labelled = assign_labels(out.assign(annotated_section=True), table)
+    labelled = assign_labels(out.assign(annotated_section=True), table, _config())
     assert "020" not in set(labelled["name"])
 
 
@@ -357,7 +378,7 @@ def test_within_slide_negatives_and_carcinoma(table: pd.DataFrame) -> None:
         ("043", 0.0, True, False),  # excluded slide stays excluded
         ("043", 0.5, False, False),  # (043 has LG, but excluded)
     ]
-    cfg = LabelConfig(within_slide_negatives=True, exclude_carcinoma=True)
+    cfg = _config(within_slide_negatives=True, exclude_carcinoma=True)
     out = assign_labels(attach_split(_ws_tiles(rows), table), table, cfg)
     assert out["label"].tolist() == [1, 0, -1, -1, -1, -1, 0, -1, -1]
     assert out["reason"].tolist() == [
@@ -369,25 +390,25 @@ def test_within_slide_negatives_and_carcinoma(table: pd.DataFrame) -> None:
     ]  # fmt: skip
 
 
-def test_new_rules_off_by_default_and_need_columns(table: pd.DataFrame) -> None:
+def test_optional_rules_can_be_off_and_need_columns(table: pd.DataFrame) -> None:
     rows = [("001", 0.0, True, False), ("003", 0.0, False, True)]
-    out = assign_labels(attach_split(_ws_tiles(rows), table), table, LabelConfig())
+    out = assign_labels(attach_split(_ws_tiles(rows), table), table, _config())
     assert out["label"].tolist() == [-1, -1]  # flags ignored without the options
     with pytest.raises(KeyError, match="strict_normal"):
         assign_labels(
             attach_split(_tiles([("001", 0, 0)]), table),
             table,
-            LabelConfig(within_slide_negatives=True),
+            _config(within_slide_negatives=True),
         )
     with pytest.raises(KeyError, match="carcinoma"):
         assign_labels(
             attach_split(_tiles([("001", 0, 0)]), table),
             table,
-            LabelConfig(exclude_carcinoma=True),
+            _config(exclude_carcinoma=True),
         )
 
 
 def test_strict_normal_with_dysplasia_is_rejected(table: pd.DataFrame) -> None:
     bad = attach_split(_ws_tiles([("001", 0.2, True, False)]), table)
     with pytest.raises(ValueError, match="strict-normal"):
-        assign_labels(bad, table, LabelConfig(within_slide_negatives=True))
+        assign_labels(bad, table, _config(within_slide_negatives=True))

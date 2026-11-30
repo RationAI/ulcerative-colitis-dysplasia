@@ -61,9 +61,9 @@ OUTCOMES = (
 REASONS = tuple(reason for _, reason, _ in OUTCOMES if reason)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class LabelConfig:
-    """Label rules.
+    """Label rules; the values used are in ``configs/labels/huncrc.yaml``.
 
     Attributes:
         min_coverage: Minimum required coverage. A tile is positive when its
@@ -85,8 +85,8 @@ class LabelConfig:
             "non_neoplastic_lesion": "annotated",
         }
     )
-    within_slide_negatives: bool = False
-    exclude_carcinoma: bool = False
+    within_slide_negatives: bool
+    exclude_carcinoma: bool
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.min_coverage <= 1.0:
@@ -135,7 +135,7 @@ def _flag(tiles: pd.DataFrame, name: str) -> pd.Series:
 
 
 def assign_labels(
-    tiles: pd.DataFrame, slide_table: pd.DataFrame, config: LabelConfig | None = None
+    tiles: pd.DataFrame, slide_table: pd.DataFrame, config: LabelConfig
 ) -> pd.DataFrame:
     """Add ``coverage``, ``label``, ``reason`` and ``neg_source`` to whole slides.
 
@@ -145,7 +145,6 @@ def assign_labels(
     on a safe slide, strict normal on a positive slide, unannotated section,
     not a safe slide.
     """
-    config = config or LabelConfig()
     scores = pd.concat([_column(tiles, LG), _column(tiles, HG)], axis=1)
     if not ((scores >= 0) & (scores <= 1 + 1e-9)).all(axis=None):
         raise ValueError("LG/HG coverage must be in [0, 1] and not NaN")
