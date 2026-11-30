@@ -135,11 +135,15 @@ def test_stage_skips_finished_slides(tiling: Path) -> None:
 
 
 @pytest.mark.parametrize("column", [LG, HG])
-def test_coverage_that_differs_from_the_tiling_fails(tiling: Path, column: str) -> None:
+@pytest.mark.parametrize("value", [1e-12, float("nan")])
+def test_coverage_that_differs_from_the_tiling_fails(
+    tiling: Path, column: str, value: float
+) -> None:
     items = slide_items(tiling, tiling / "slides.csv", ["train"], set())
     ((slide, tiles),) = items
-    tiles = tiles.assign(**{column: tiles[column] + 1e-12})
-    with pytest.raises(ValueError, match=f"001: {column} differs"):
+    # only one tile differs (its coverage is 0); max() would skip a single NaN
+    tiles = tiles.assign(**{column: [tiles[column].iloc[0], value]})
+    with pytest.raises(ValueError, match=f"001: {column} differs .* on 1 tiles"):
         annotate_slide(slide, tiles, tiling / "annotations", 2)
 
 

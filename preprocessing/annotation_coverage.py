@@ -191,11 +191,11 @@ def annotate_slide(
         slide["downsample"],
     )
     for column in (LG, HG):
-        difference = (flags[f"{column}_half"] - tiles[column]).abs().max()
-        if difference != 0:
+        different = flags[f"{column}_half"] != tiles[column]  # also true for NaN
+        if different.any():
             raise ValueError(
-                f"{slide['name']}: {column} differs from the tiling, "
-                f"max |diff| {difference}"
+                f"{slide['name']}: {column} differs from the tiling "
+                f"on {different.sum()} tiles"
             )
 
     flags["annotated_section"] = annotated_sections(
