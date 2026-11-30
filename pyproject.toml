@@ -37,5 +37,5 @@ rationai-masks = { git = "https://gitlab.ics.muni.cz/rationai/digital-pathology/
 ratiopath = { git = "https://github.com/RationAI/ratiopath.git" }
 
 [dependency-groups]
-dev = ["mypy", "ruff", "ipykernel"]
+dev = ["mypy", "ruff", "ipykernel", "pytest"]
 job = ["rationai-kube-jobs"]
