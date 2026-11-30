@@ -12,9 +12,9 @@ from preprocessing.annotation_coverage import annotated_sections
 
 TABLE = pd.DataFrame(
     {
-        "name": ["002", "010"],
-        "category": ["negative", "non_neoplastic_lesion"],
-        "polyp_type": ["Not_applicable", "hyperplastic"],
+        "name": ["001", "002", "010"],
+        "category": ["adenoma", "negative", "non_neoplastic_lesion"],
+        "polyp_type": ["tubular_adenoma", "Not_applicable", "hyperplastic"],
     }
 )
 
@@ -33,6 +33,20 @@ def test_non_neoplastic_negatives_only_from_annotated_section() -> None:
     assert out["label"].tolist() == [0, -1]
     assert out["reason"].tolist() == [None, "unannotated_section"]
     assert out["neg_source"].tolist() == ["safe_slide", None]
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"), [("001", "not_safe_slide"), ("010", "unannotated_section")]
+)
+def test_strict_normal_negatives_only_from_annotated_section(
+    name: str, reason: str
+) -> None:
+    tiles = _tiles(name, [True, True, False]).assign(
+        **{LG: [0.5, 0.0, 0.0], "strict_normal": [False, True, True]}
+    )
+    out = assign_labels(tiles, TABLE, replace(CONFIG, within_slide_negatives=True))
+    assert out["label"].tolist() == [1, 0, -1]
+    assert out["reason"].tolist() == [None, None, reason]
 
 
 def test_negative_slide_uses_all_sections() -> None:

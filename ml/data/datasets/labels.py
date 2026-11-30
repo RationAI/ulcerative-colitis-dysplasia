@@ -72,7 +72,8 @@ class LabelConfig:
         exclude_serrated: Also exclude slides with a serrated polyp type.
         negative_sections: Slide categories whose zero-coverage tiles are
             negatives, and from which sections: ``all`` or ``annotated``.
-        within_slide_negatives: Strict-normal tiles of positive slides are negatives.
+        within_slide_negatives: Strict-normal tiles in the annotated section of
+            positive slides are negatives.
         exclude_carcinoma: Carcinoma tiles are never labelled.
     """
 
@@ -166,7 +167,8 @@ def assign_labels(
     positive_slide = dysplasia.groupby(tiles["name"]).transform("any")
 
     by_section = on(safe_slide_names(slide_table, config, "annotated"))
-    in_section = _flag(tiles, ANNOTATED_SECTION) if by_section.any() else none
+    needs_section = config.within_slide_negatives or by_section.any()
+    in_section = _flag(tiles, ANNOTATED_SECTION) if needs_section else none
     safe = on(safe_slide_names(slide_table, config, "all")) | (by_section & in_section)
 
     outcome = np.select(
@@ -176,7 +178,7 @@ def assign_labels(
             dysplasia & (coverage >= config.min_coverage),
             dysplasia,
             safe,
-            strict_normal & positive_slide,
+            strict_normal & positive_slide & in_section,
             by_section,
         ],
         range(len(OUTCOMES) - 1),

@@ -379,7 +379,8 @@ def test_within_slide_negatives_and_carcinoma(table: pd.DataFrame) -> None:
         ("043", 0.5, False, False),  # (043 has LG, but excluded)
     ]
     cfg = _config(within_slide_negatives=True, exclude_carcinoma=True)
-    out = assign_labels(attach_split(_ws_tiles(rows), table), table, cfg)
+    tiles = _ws_tiles(rows).assign(annotated_section=True)
+    out = assign_labels(attach_split(tiles, table), table, cfg)
     assert out["label"].tolist() == [1, 0, -1, -1, -1, -1, 0, -1, -1]
     assert out["reason"].tolist() == [
         None, None, "not_safe_slide", "carcinoma", "not_safe_slide", "carcinoma",
