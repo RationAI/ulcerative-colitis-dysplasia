@@ -1,0 +1,27 @@
+# @package _global_
+
+# IBD-45 -- HunCRC tile selection. filter_tiles drops tiles we cannot trust;
+# training decides what the kept tiles mean.
+
+#: Join this dataset.csv column onto the tiles.
+slide_category_column: category
+
+#: Trust the whole slide (all sections normal) when the slide-level category
+#: is this -- "negative slides are normal throughout" (HunCRC KB).
+negative_slide_category: negative
+
+#: Drop tiles carrying none of buffer_classes within this distance (um) of a
+#: tile that does.
+buffer_distance_um: 500
+buffer_classes:
+  - lowgrade_dysplasia
+  - highgrade_dysplasia
+  - adenocarcinoma
+  - suspicious_for_invasion
+  - lymphovascular_invasion
+  - tumor_necrosis
+
+#: group column rules {group: [classes]} -- a tile takes the first matching
+#: group. Definitions pending in the HunCRC Tile Selection KB article
+#: (IBD-A-46); empty = no group column until then.
+group_rules: {}
