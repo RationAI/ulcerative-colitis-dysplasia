@@ -1,0 +1,13 @@
+# @package _global_
+
+ratios:
+  train: 0.7
+  test_preliminary: 0.15
+  test_final: 0.15
+n_folds: 5
+random_state: 42
+lg_class: "LG Dysplasia"
+hg_class: "HG Dysplasia"
+#: empty -> the whole train/test split is redrawn (with stratification)
+keep_test_sets: {}
+slide_categories_csv: ""
