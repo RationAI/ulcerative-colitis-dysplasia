@@ -1,0 +1,4 @@
+# @package _global_
+
+# IBD uses only the cohort-generic annotated-section rule in filter_tiles.py;
+# no cohort policy keys.
