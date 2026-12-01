@@ -1,0 +1,19 @@
+# @package _global_
+
+#: unused in keep_test_sets mode (train = everything outside the kept tests)
+ratios:
+  train: 0.7
+  test_preliminary: 0.15
+  test_final: 0.15
+n_folds: 5
+random_state: 42
+lg_class: "lowgrade_dysplasia"
+hg_class: "highgrade_dysplasia"
+#: Keep the official 140 / 30 / 30 test sets from run faea6046 unchanged;
+#: redraw only the 5 folds inside the 140 training slides.
+keep_test_sets:
+  test_preliminary: mlflow-artifacts:/168/<FAEA6046_RUN>/artifacts/test_preliminary.csv
+  test_final: mlflow-artifacts:/168/<FAEA6046_RUN>/artifacts/test_final.csv
+#: per-slide categories (slide_level_annotations.csv) for the cross-fold
+#: spread check -- negative / non_neoplastic_lesion in particular
+slide_categories_csv: ${dataset.data_path}/slide_level_annotations.csv

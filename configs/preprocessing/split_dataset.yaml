@@ -1,12 +1,8 @@
 # @package _global_
 
-splits:
-  train: 0.7
-  test_preliminary: 0.15
-  test_final: 0.15
-
-n_folds: 5
-random_state: 42
+#: Stratification settings (ratios, n_folds, random_state, lg/hg classes,
+#: keep_test_sets, slide_categories_csv) are cohort specific and live in
+#: configs/experiment/preprocessing/split/<cohort>.yaml.
 
 metadata:
   run_name: "✂️ Dataset splitting"
