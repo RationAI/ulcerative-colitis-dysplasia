@@ -17,6 +17,7 @@ dependencies = [
     "ray[data]>=2.40.0",
     "pyvips",
     "openslide-python",
+    "rasterio",
     "tqdm",
     "mlflow>=3.10.1",
     "scikit-learn",

@@ -1,0 +1,9 @@
+# @package _global_
+
+level: 3
+max_concurrent: 4
+mlflow_artifact_path: "annot_masks"
+
+metadata:
+  run_name: "✍️ Annotation masks Creation"
+  description: "Create annotation masks from manual annotations"
