@@ -43,13 +43,20 @@ class Positive:
 
 @dataclass(frozen=True, kw_only=True)
 class Negative:
-    """A tile is negative when it is far enough from a lesion and either the
-    sum of ``classes`` is >= ``min_coverage``, or it has no annotation at all on
-    a slide whose category is in ``unlabelled_on_categories``.
-    """  # noqa: D205
+    """A tile is negative when it is far enough from a lesion.
+
+    It must also meet one of:
+
+    * the sum of ``classes`` is >= ``min_coverage`` on a slide whose category is
+      in ``categories`` (``None``: every slide, for cohorts without categories),
+      or
+    * it has no class other than ``classes`` (also no annotation at all) on a
+      slide whose category is in ``unlabelled_on_categories``.
+    """
 
     classes: tuple[str, ...] = ()
     min_coverage: float = 1.0
+    categories: tuple[str, ...] | None = None
     unlabelled_on_categories: tuple[str, ...] = ()
     min_dist_to_lesion_um: float = 0.0
 
@@ -101,6 +108,12 @@ def _coverage(batch: Mapping[str, list[Any]], classes: Iterable[str]) -> np.ndar
     return values
 
 
+def _on_categories(
+    batch: Mapping[str, list[Any]], categories: Iterable[str]
+) -> np.ndarray:
+    return np.isin(np.asarray(batch["category"]), list(categories))
+
+
 def _label_batch(
     batch: Mapping[str, list[Any]],
     config: LabelConfig,
@@ -114,20 +127,22 @@ def _label_batch(
     excluded_slide = np.isin(np.asarray(batch["slide_id"]), list(excluded_slide_ids))
     excluded_class = (_coverage(batch, exc.classes) > 0).any(axis=0)
 
+    negative_coverage = _coverage(batch, neg.classes).sum(axis=0)
     negative = (
-        _coverage(batch, neg.classes).sum(axis=0) >= neg.min_coverage
+        (negative_coverage >= neg.min_coverage)
         if neg.classes
         else np.zeros(n, dtype=bool)
     )
+    if neg.categories is not None:
+        negative &= _on_categories(batch, neg.categories)
     if neg.unlabelled_on_categories:
         annotation = np.asarray(batch["annotation"], dtype=float)
         if not (annotation >= 0).all():  # also rejects NaN
             raise ValueError("annotation must be >= 0, not NaN")
-        unannotated = annotation == 0
-        category = np.isin(
-            np.asarray(batch["category"]), list(neg.unlabelled_on_categories)
+        only_negative_classes = annotation <= negative_coverage + 1e-9
+        negative |= only_negative_classes & _on_categories(
+            batch, neg.unlabelled_on_categories
         )
-        negative |= unannotated & category
     far = np.ones(n, dtype=bool)
     if neg.min_dist_to_lesion_um > 0:
         dist = np.asarray(batch["dist_to_lesion_um"], dtype=float)

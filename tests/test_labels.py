@@ -149,6 +149,36 @@ def test_negative_classes_are_summed() -> None:
     assert _outcomes(_label([tile], config)) == [(NEGATIVE, "")]
 
 
+def test_class_negatives_only_on_the_given_categories() -> None:
+    config = _config(negative={"categories": ("negative", "non_neoplastic_lesion")})
+    tiles = [
+        _tile(normal=1.0, annotation=1.0, category="non_neoplastic_lesion"),
+        _tile(normal=1.0, annotation=1.0, category="adenoma"),
+        _tile(normal=1.0, annotation=1.0, category="CRC"),
+    ]
+    assert _outcomes(_label(tiles, config)) == [
+        (NEGATIVE, ""),
+        (EXCLUDED, "unlabelled"),
+        (EXCLUDED, "unlabelled"),
+    ]
+
+
+def test_whole_slide_normal_categories() -> None:
+    """On unlabelled_on_categories a tile with only negative classes is negative."""
+    tiles = [
+        _tile(category="negative", normal=0.6, annotation=0.6),
+        _tile(category="negative", artifact=0.3, annotation=0.3),
+        _tile(category="negative", normal=0.6, artifact=0.3, annotation=0.9),
+        _tile(category="non_neoplastic_lesion", normal=0.6, annotation=0.6),
+    ]
+    assert _outcomes(_label(tiles)) == [
+        (NEGATIVE, ""),
+        (EXCLUDED, "unlabelled"),
+        (EXCLUDED, "unlabelled"),
+        (EXCLUDED, "unlabelled"),
+    ]
+
+
 def test_cohort_without_categories_or_distance() -> None:
     """IKEM-like: no category or dist_to_lesion_um column is needed."""
     config = LabelConfig(
@@ -231,6 +261,8 @@ def test_huncrc_config_instantiates() -> None:
     assert isinstance(config, LabelConfig)
     assert config.negative.min_dist_to_lesion_um == 500
     assert list(config.exclude.slides) == ["043", "135", "140"]
+    assert list(config.negative.classes) == ["normal", "inflammation"]
+    assert list(config.negative.categories) == ["negative", "non_neoplastic_lesion"]
 
 
 # --- labelled tiles -----------------------------------------------------------

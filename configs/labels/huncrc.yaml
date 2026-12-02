@@ -1,4 +1,6 @@
-# Label rules (IBD-45 / IBD-A-46); every variant is its own config.
+# Label rules per IBD-A-46 (recommended minimum: LG + HG against the safe
+# groups) and IBD-45. Every variant is its own config, e.g. the "Restricted"
+# group adds adenoma to negative.categories.
 _target_: ml.data.datasets.labels.LabelConfig
 _convert_: all
 positive:
@@ -7,12 +9,13 @@ positive:
   min_coverage: 0.0 # positive when coverage >= this and > 0
 negative:
   _target_: ml.data.datasets.labels.Negative
-  classes: [normal]
+  classes: [normal, inflammation]
   min_coverage: 1.0
-  unlabelled_on_categories: [negative]
+  categories: [negative, non_neoplastic_lesion] # the safe groups
+  unlabelled_on_categories: [negative] # the whole slide is normal
   min_dist_to_lesion_um: 500
 exclude:
   _target_: ml.data.datasets.labels.Exclude
-  classes:
+  classes: # never negative
     [adenocarcinoma, suspicious_for_invasion, lymphovascular_invasion, tumor_necrosis]
   slides: ["043", "135", "140"]
