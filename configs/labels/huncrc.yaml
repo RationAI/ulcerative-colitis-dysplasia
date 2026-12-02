@@ -19,3 +19,4 @@ exclude:
   classes: # never negative
     [adenocarcinoma, suspicious_for_invasion, lymphovascular_invasion, tumor_necrosis]
   slides: ["043", "135", "140"]
+  polyp_types: [sessile_serrated, traditional_serrated] # precursor lesions

@@ -27,9 +27,30 @@ from ml.data.datasets.labels import (
 REPO = Path(__file__).resolve().parents[1]
 LG, HG, NORMAL, CARCINOMA = "lg", "hg", "normal", "carcinoma"
 
+#: (id, name, category, polyp type); slide info comes only from this table
+SLIDE_ROWS = [
+    ("h1", "001", "adenoma", "tubular_adenoma"),
+    ("h2", "002", "negative", "Not_applicable"),
+    ("h3", "043", "non_neoplastic_lesion", "Not_applicable"),
+    ("h4", "004", "non_neoplastic_lesion", "hyperplastic"),
+    ("h5", "005", "CRC", "Not_applicable"),
+    ("h6", "006", "adenoma", "sessile_serrated"),
+]
 SLIDES = Dataset.from_dict(
-    {"id": ["h1", "h2", "h3"], "path": ["/d/001.mrxs", "/d/002.mrxs", "/d/043.mrxs"]}
+    {
+        "id": [r[0] for r in SLIDE_ROWS],
+        "path": [f"/d/{r[1]}.mrxs" for r in SLIDE_ROWS],
+        "category": [r[2] for r in SLIDE_ROWS],
+        "polyp_type": [r[3] for r in SLIDE_ROWS],
+    }
 )
+#: one slide of each category that the tests pick by category
+SLIDE_OF = {
+    "adenoma": "h1",
+    "negative": "h2",
+    "non_neoplastic_lesion": "h4",
+    "CRC": "h5",
+}
 
 
 def _config(
@@ -62,9 +83,10 @@ def _tile(**values: Any) -> dict[str, Any]:
         NORMAL: 0.0,
         CARCINOMA: 0.0,
         "annotation": 0.0,
-        "category": "adenoma",
         "dist_to_lesion_um": float("inf"),
     }
+    if "category" in values:  # the tile goes on a slide of that category
+        values["slide_id"] = SLIDE_OF[values.pop("category")]
     return tile | values
 
 
@@ -179,8 +201,31 @@ def test_whole_slide_normal_categories() -> None:
     ]
 
 
+def test_category_comes_from_the_slide_table() -> None:
+    """A category column on the tiles is ignored; the slide table decides."""
+    tile = _tile(category="adenoma") | {"category": "negative"}
+    assert _outcomes(_label([tile])) == [(EXCLUDED, "unlabelled")]
+
+
+def test_excluded_polyp_types() -> None:
+    config = _config(exclude={"polyp_types": ("sessile_serrated",)})
+    tiles = [
+        _tile(slide_id="h6", lg=1.0, annotation=1.0),
+        _tile(slide_id="h1", lg=1.0, annotation=1.0),
+    ]
+    assert _outcomes(_label(tiles, config)) == [
+        (EXCLUDED, "excluded_slide"),
+        (POSITIVE, ""),
+    ]
+
+
+def test_tile_of_unknown_slide_fails() -> None:
+    with pytest.raises(ValueError, match="not in the slide table"):
+        _label([_tile(slide_id="nope")])
+
+
 def test_cohort_without_categories_or_distance() -> None:
-    """IKEM-like: no category or dist_to_lesion_um column is needed."""
+    """IKEM-like: no category, polyp type or dist_to_lesion_um is needed."""
     config = LabelConfig(
         positive=Positive(classes=("LG Dysplasia", "HG Dysplasia")),
         negative=Negative(),
@@ -192,7 +237,8 @@ def test_cohort_without_categories_or_distance() -> None:
             {"slide_id": "h1", "LG Dysplasia": 0.0, "HG Dysplasia": 0.0},
         ]
     )
-    assert _outcomes(assign_labels(data, SLIDES, config)) == [
+    slides = Dataset.from_dict({"id": ["h1"], "path": ["/d/1_1_HE_A.czi"]})
+    assert _outcomes(assign_labels(data, slides, config)) == [
         (POSITIVE, ""),
         (EXCLUDED, "unlabelled"),
     ]
@@ -263,6 +309,10 @@ def test_huncrc_config_instantiates() -> None:
     assert list(config.exclude.slides) == ["043", "135", "140"]
     assert list(config.negative.classes) == ["normal", "inflammation"]
     assert list(config.negative.categories) == ["negative", "non_neoplastic_lesion"]
+    assert list(config.exclude.polyp_types) == [
+        "sessile_serrated",
+        "traditional_serrated",
+    ]
 
 
 # --- labelled tiles -----------------------------------------------------------
