@@ -1,0 +1,5 @@
+# @package _global_
+
+# IBD-44: prov-gigapath, trained at 20x only (~0.5 mpp -> mpp049).
+model: prov-gigapath
+svc: http://rayservice-model-huncrc-serve-svc.rationai-jobs-ns.svc.cluster.local:8000

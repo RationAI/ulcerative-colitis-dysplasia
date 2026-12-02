@@ -1,0 +1,5 @@
+# @package _global_
+
+# IBD-43: Virchow2, trained at 5x-40x.
+model: virchow2
+svc: http://rayservice-model-fix-serve-svc.rationai-jobs-ns.svc.cluster.local:8000
