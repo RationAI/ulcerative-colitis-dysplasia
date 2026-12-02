@@ -3,8 +3,7 @@
 Tiles are loaded by ``preprocessing.huncrc_tiles``, which holds the test_final
 guard; its functions are re-exported here. A tile's coverage is
 ``max(LG, HG)`` over its central half (the tiling's ``lowgrade_dysplasia`` and
-``highgrade_dysplasia`` columns). The per-tile flags come from
-``preprocessing.annotation_coverage``.
+``highgrade_dysplasia`` columns).
 """
 
 from collections.abc import Iterable, Mapping

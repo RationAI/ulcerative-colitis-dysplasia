@@ -1,7 +1,0 @@
-# @package _global_
-
-defaults:
-  - /dataset/huncrc/tiled@dataset
-  - _self_
-
-output_dir: /mnt/projects/huncrc_dysplasia/annotation_coverage

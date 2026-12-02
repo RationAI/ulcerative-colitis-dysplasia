@@ -27,13 +27,6 @@ def main(config):
 main()
 """
 
-# The real stage as __main__; it crashes before it needs ray.
-STAGE = """
-import contextlib, runpy, ray
-ray.init = lambda **kwargs: contextlib.nullcontext()
-runpy.run_module("preprocessing.annotation_coverage", run_name="__main__")
-"""
-
 
 def _run(code: str, tmp_path: Path, *args: str) -> tuple[int, list[str]]:
     """Exit code of the process and the status of every MLflow run it made."""
@@ -65,33 +58,3 @@ def test_run_status(body: str, status: str, tmp_path: Path) -> None:
     exit_code, statuses = _run(SCRIPT.format(body=body), tmp_path)
     assert statuses == [status]
     assert (exit_code == 0) == (status == "FINISHED")
-
-
-BREAK_AUTOLOG = """
-from rationai.mlkit.lightning.loggers import MLFlowLogger
-def crash(*args): raise ValueError("crash")
-MLFlowLogger.log_hyperparams = crash
-"""
-
-
-@pytest.mark.parametrize(
-    ("patch", "annot_path", "statuses"),
-    [
-        pytest.param("", "missing", ["FAILED"], id="error in main"),
-        pytest.param(BREAK_AUTOLOG, "missing", ["FAILED"], id="error in autolog"),
-        # fails before any run exists, so nothing can look finished
-        pytest.param("", "???", [], id="missing config value"),
-    ],
-)
-def test_crashed_stage_is_never_finished(
-    patch: str, annot_path: str, statuses: list[str], tmp_path: Path
-) -> None:
-    result = _run(
-        patch + STAGE,
-        tmp_path,
-        "+experiment=preprocessing/annotation_coverage/huncrc",
-        f"dataset.annot_path={annot_path}",
-        f"dataset.mlflow_uris.tiling={tmp_path / 'missing'}",
-        f"output_dir={tmp_path / 'out'}",
-    )
-    assert result == (1, statuses)
