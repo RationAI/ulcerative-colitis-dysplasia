@@ -1,233 +1,194 @@
-"""Tile labels for HunCRC.
+"""Tile labels from class coverage, slide category and distance to a lesion.
 
-Tiles are loaded by ``preprocessing.huncrc_tiles``, which holds the test_final
-guard; its functions are re-exported here. A tile's coverage is
-``max(LG, HG)`` over its central half (the tiling's ``lowgrade_dysplasia`` and
-``highgrade_dysplasia`` columns).
+The same code serves both cohorts; every decision is in the label config
+(``configs/labels/``), so each variant is its own experiment. The tile columns
+are the ones preprocessing writes: one coverage column per class in
+``dataset.target_groups`` and ``annotation`` (tiling), ``category``
+(filter_tiles) and ``dist_to_lesion_um`` (IBD-45).
 """
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import numpy as np
-import pandas as pd
-
-from preprocessing.huncrc_tiles import (
-    HG,
-    LG,
-    attach_split,
-    check_slide_name,
-    load_slide_table,
-    load_tiles,
-    read_split_rows,
-)
+from datasets import Dataset
 
 
-__all__ = [
-    "HG",
-    "LG",
-    "LabelConfig",
-    "assign_labels",
-    "attach_split",
-    "labelled_tiles",
-    "load_slide_table",
-    "load_tiles",
-    "read_split_rows",
-    "safe_slide_names",
-    "summarize",
-]
+POSITIVE = 1
+NEGATIVE = 0
+EXCLUDED = -1
 
-
-STRICT_NORMAL = "strict_normal"
-CARCINOMA = "carcinoma"
-ANNOTATED_SECTION = "annotated_section"
-
-LABEL_POSITIVE = 1
-LABEL_NEGATIVE = 0
-LABEL_EXCLUDED = -1
-
-#: (label, reason, neg_source) of each rule in assign_labels, strongest first
+#: outcome of each rule in _label_batch, in the order they are tried
 OUTCOMES = (
-    (LABEL_EXCLUDED, "excluded_slide", None),
-    (LABEL_EXCLUDED, "carcinoma", None),
-    (LABEL_POSITIVE, None, None),
-    (LABEL_EXCLUDED, "ambiguous_coverage", None),
-    (LABEL_NEGATIVE, None, "safe_slide"),
-    (LABEL_NEGATIVE, None, "positive_slide_normal"),
-    (LABEL_EXCLUDED, "unannotated_section", None),
-    (LABEL_EXCLUDED, "not_safe_slide", None),
+    "excluded_slide",
+    "excluded_class",
+    "positive",
+    "ambiguous_coverage",
+    "negative",
+    "near_lesion",
 )
-REASONS = tuple(reason for _, reason, _ in OUTCOMES if reason)
+#: why a tile is excluded (its ``reason``)
+REASONS = (*(o for o in OUTCOMES if o not in ("positive", "negative")), "unlabelled")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Positive:
+    """A tile is positive when ``max`` of ``classes`` is > 0 and >= ``min_coverage``."""
+
+    classes: tuple[str, ...]
+    min_coverage: float = 0.0
+
+
+@dataclass(frozen=True, kw_only=True)
+class Negative:
+    """A tile is negative when it is far enough from a lesion and either the
+    sum of ``classes`` is >= ``min_coverage``, or it has no annotation at all on
+    a slide whose category is in ``unlabelled_on_categories``.
+    """  # noqa: D205
+
+    classes: tuple[str, ...] = ()
+    min_coverage: float = 1.0
+    unlabelled_on_categories: tuple[str, ...] = ()
+    min_dist_to_lesion_um: float = 0.0
+
+
+@dataclass(frozen=True, kw_only=True)
+class Exclude:
+    """Tiles with any coverage of ``classes``, and all tiles of ``slides`` (names)."""
+
+    classes: tuple[str, ...] = ()
+    slides: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
 class LabelConfig:
-    """Label rules; the values used are in ``configs/labels/huncrc.yaml``.
+    """Label rules; the first that matches wins: excluded slide, excluded class,
+    positive, coverage below ``positive.min_coverage``, negative, too close to a
+    lesion, otherwise unlabelled.
+    """  # noqa: D205
 
-    Attributes:
-        min_coverage: Minimum required coverage. A tile is positive when its
-            coverage is at least this and above zero.
-        exclude_slides: Slides that are never labelled.
-        exclude_serrated: Also exclude slides with a serrated polyp type.
-        negative_sections: Slide categories whose zero-coverage tiles are
-            negatives, and from which sections: ``all`` or ``annotated``.
-        within_slide_negatives: Strict-normal tiles in the annotated section of
-            positive slides are negatives.
-        exclude_carcinoma: Carcinoma tiles are never labelled.
-    """
-
-    min_coverage: float = 0.0
-    exclude_slides: Iterable[str] = ("043", "135", "140")
-    exclude_serrated: bool = True
-    negative_sections: Mapping[str, str] = field(
-        default_factory=lambda: {
-            "negative": "all",
-            "non_neoplastic_lesion": "annotated",
-        }
-    )
-    within_slide_negatives: bool
-    exclude_carcinoma: bool
+    positive: Positive
+    negative: Negative
+    exclude: Exclude
 
     def __post_init__(self) -> None:
-        if not 0.0 <= self.min_coverage <= 1.0:
-            raise ValueError(f"min_coverage must be in [0, 1], got {self.min_coverage}")
-        for name in self.exclude_slides:
-            check_slide_name(name)
-        unknown = set(self.negative_sections.values()) - {"all", "annotated"}
-        if unknown:
-            raise ValueError(f"negative_sections must be all/annotated, got {unknown}")
+        if not self.positive.classes:
+            raise ValueError("positive.classes must not be empty")
+        for name, value in (
+            ("positive.min_coverage", self.positive.min_coverage),
+            ("negative.min_coverage", self.negative.min_coverage),
+        ):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1], got {value}")
+        if self.negative.min_dist_to_lesion_um < 0:
+            raise ValueError("negative.min_dist_to_lesion_um must be >= 0")
+        groups = (self.positive.classes, self.negative.classes, self.exclude.classes)
+        for i, a in enumerate(groups):
+            for b in groups[i + 1 :]:
+                if shared := set(a) & set(b):
+                    raise ValueError(f"a class can have only one role: {shared}")
 
 
-def excluded_slide_names(slide_table: pd.DataFrame, config: LabelConfig) -> set[str]:
-    excluded = set(config.exclude_slides)
-    if config.exclude_serrated:
-        serrated = slide_table["polyp_type"].str.contains(
-            "serrated", case=False, na=False
-        )
-        excluded |= set(slide_table.loc[serrated, "name"])
-    return excluded
+def _coverage(batch: Mapping[str, list[Any]], classes: Iterable[str]) -> np.ndarray:
+    columns = [np.asarray(batch[c], dtype=float) for c in classes]
+    if not columns:
+        return np.zeros((0, len(batch["slide_id"])))
+    values = np.stack(columns)
+    if not ((values >= 0) & (values <= 1 + 1e-9)).all():  # also rejects NaN
+        raise ValueError(f"coverage of {list(classes)} must be in [0, 1], not NaN")
+    return values
 
 
-def safe_slide_names(
-    slide_table: pd.DataFrame, config: LabelConfig, sections: str | None = None
-) -> set[str]:
-    """Slides that can give zero-coverage negatives, optionally of one section rule."""
-    categories = [
-        category
-        for category, rule in config.negative_sections.items()
-        if sections in (None, rule)
-    ]
-    safe = slide_table.loc[slide_table["category"].isin(categories), "name"]
-    return set(safe) - excluded_slide_names(slide_table, config)
+def _label_batch(
+    batch: Mapping[str, list[Any]],
+    config: LabelConfig,
+    excluded_slide_ids: set[str],
+) -> dict[str, list[Any]]:
+    n = len(batch["slide_id"])
+    pos, neg, exc = config.positive, config.negative, config.exclude
 
-
-def _column(tiles: pd.DataFrame, name: str) -> pd.Series:
-    if name not in tiles.columns:
-        raise KeyError(f"tiles is missing column {name!r}")
-    return tiles[name]
-
-
-def _flag(tiles: pd.DataFrame, name: str) -> pd.Series:
-    # A failed join turns bool into object with NaN, and bool(NaN) is True.
-    if (column := _column(tiles, name)).dtype != bool:
-        raise TypeError(f"column {name!r} must be bool, got {column.dtype}")
-    return column
-
-
-def assign_labels(
-    tiles: pd.DataFrame, slide_table: pd.DataFrame, config: LabelConfig
-) -> pd.DataFrame:
-    """Add ``coverage``, ``label``, ``reason`` and ``neg_source`` to whole slides.
-
-    Every tile is kept. Excluded tiles get label -1 and a ``reason``; use
-    :func:`labelled_tiles` before training or validation. The first matching
-    rule wins: excluded slide, carcinoma, positive, ambiguous coverage, negative
-    on a safe slide, strict normal on a positive slide, unannotated section,
-    not a safe slide.
-    """
-    scores = pd.concat([_column(tiles, LG), _column(tiles, HG)], axis=1)
-    if not ((scores >= 0) & (scores <= 1 + 1e-9)).all(axis=None):
-        raise ValueError("LG/HG coverage must be in [0, 1] and not NaN")
-
-    def on(slides: set[str]) -> pd.Series:
-        return tiles["name"].isin(slides)
-
-    none = pd.Series(False, index=tiles.index)
-    coverage = scores.max(axis=1)
+    coverage = _coverage(batch, pos.classes).max(axis=0)
     dysplasia = coverage > 0
-    excluded = on(excluded_slide_names(slide_table, config))
+    excluded_slide = np.isin(np.asarray(batch["slide_id"]), list(excluded_slide_ids))
+    excluded_class = (_coverage(batch, exc.classes) > 0).any(axis=0)
 
-    carcinoma = _flag(tiles, CARCINOMA) if config.exclude_carcinoma else none
-    strict_normal = (
-        _flag(tiles, STRICT_NORMAL) if config.within_slide_negatives else none
+    negative = (
+        _coverage(batch, neg.classes).sum(axis=0) >= neg.min_coverage
+        if neg.classes
+        else np.zeros(n, dtype=bool)
     )
-    if (strict_normal & dysplasia).any():
-        raise ValueError("a strict-normal tile has LG/HG coverage")
-    positive_slide = dysplasia.groupby(tiles["name"]).transform("any")
-
-    by_section = on(safe_slide_names(slide_table, config, "annotated"))
-    needs_section = config.within_slide_negatives or by_section.any()
-    in_section = _flag(tiles, ANNOTATED_SECTION) if needs_section else none
-    safe = on(safe_slide_names(slide_table, config, "all")) | (by_section & in_section)
+    if neg.unlabelled_on_categories:
+        annotation = np.asarray(batch["annotation"], dtype=float)
+        if not (annotation >= 0).all():  # also rejects NaN
+            raise ValueError("annotation must be >= 0, not NaN")
+        unannotated = annotation == 0
+        category = np.isin(
+            np.asarray(batch["category"]), list(neg.unlabelled_on_categories)
+        )
+        negative |= unannotated & category
+    far = np.ones(n, dtype=bool)
+    if neg.min_dist_to_lesion_um > 0:
+        dist = np.asarray(batch["dist_to_lesion_um"], dtype=float)
+        if np.isnan(dist).any():
+            raise ValueError("dist_to_lesion_um must not be NaN")
+        far = dist >= neg.min_dist_to_lesion_um
 
     outcome = np.select(
         [
-            excluded,
-            carcinoma,
-            dysplasia & (coverage >= config.min_coverage),
+            excluded_slide,
+            excluded_class,
+            dysplasia & (coverage >= pos.min_coverage),
             dysplasia,
-            safe,
-            strict_normal & positive_slide & in_section,
-            by_section,
+            negative & far,
+            negative,
         ],
-        range(len(OUTCOMES) - 1),
-        default=len(OUTCOMES) - 1,
+        OUTCOMES,
+        default="unlabelled",
     )
-    labels, reasons, sources = (
-        np.array(values, dtype=dtype)[outcome]
-        for values, dtype in zip(
-            zip(*OUTCOMES, strict=True), (np.int8, object, object), strict=True
-        )
+    label = np.where(
+        outcome == "positive",
+        POSITIVE,
+        np.where(outcome == "negative", NEGATIVE, EXCLUDED),
     )
-    return tiles.assign(
-        coverage=coverage, label=labels, reason=reasons, neg_source=sources
+    reason = ["" if r in ("positive", "negative") else str(r) for r in outcome]
+    return {"label": label.tolist(), "reason": reason}
+
+
+def assign_labels(tiles: Dataset, slides: Dataset, config: LabelConfig) -> Dataset:
+    """Add ``label`` (1, 0 or -1) and ``reason`` (why -1, else "") to every tile.
+
+    ``slides`` maps slide ids to names (the ``path`` stem) for
+    ``exclude.slides``.
+    """
+    names = {
+        Path(path).stem: id_
+        for id_, path in zip(slides["id"], slides["path"], strict=True)
+    }
+    excluded_slide_ids = {names[n] for n in config.exclude.slides if n in names}
+    return tiles.map(
+        _label_batch,
+        batched=True,
+        fn_kwargs={"config": config, "excluded_slide_ids": excluded_slide_ids},
     )
 
 
-def labelled_tiles(tiles: pd.DataFrame) -> pd.DataFrame:
+def labelled_tiles(tiles: Dataset) -> Dataset:
     """Drop the excluded tiles; training and validation data must come from here.
 
     Raises:
         ValueError: If a label is not -1, 0 or 1, or an excluded tile (one with a
             ``reason``) lost its -1, e.g. through a cast to 0 or to unsigned.
     """
-    label = tiles["label"]
-    if not label.isin([LABEL_EXCLUDED, LABEL_NEGATIVE, LABEL_POSITIVE]).all():
-        raise ValueError(f"labels must be -1, 0 or 1, got {set(label.unique())}")
-    if ((label == LABEL_EXCLUDED) != tiles["reason"].notna()).any():
+    label = np.asarray(tiles["label"])
+    if not np.isin(label, [EXCLUDED, NEGATIVE, POSITIVE]).all():
+        raise ValueError(f"labels must be -1, 0 or 1, got {set(label.tolist())}")
+    has_reason = np.array(tiles["reason"], dtype=object) != ""
+    if ((label == EXCLUDED) != has_reason).any():
         raise ValueError(
             "label -1 and reason disagree: an excluded tile was relabelled"
         )
-    return tiles[label != LABEL_EXCLUDED]
-
-
-def summarize(
-    labelled: pd.DataFrame, by: Iterable[str] = ("split", "fold")
-) -> pd.DataFrame:
-    """Labels, contributing slides and excluded tiles by reason, per group."""
-
-    def summary(group: pd.DataFrame) -> pd.Series:
-        pos = group.loc[group["label"] == LABEL_POSITIVE, "name"]
-        neg = group.loc[group["label"] == LABEL_NEGATIVE, "name"]
-        return pd.Series(
-            {
-                "pos": len(pos),
-                "neg": len(neg),
-                "neg_per_pos": len(neg) / len(pos) if len(pos) else np.nan,
-                "pos_slides": pos.nunique(),
-                "neg_slides": neg.nunique(),
-                **{reason: (group["reason"] == reason).sum() for reason in REASONS},
-            }
-        )
-
-    return labelled.groupby(list(by), dropna=False).apply(summary, include_groups=False)
+    return tiles.filter(
+        lambda batch: (np.asarray(batch["label"]) != EXCLUDED).tolist(), batched=True
+    )
