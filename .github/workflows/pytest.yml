@@ -1,0 +1,11 @@
+name: Pytest (RationAI Standard)
+on:
+  push:
+    branches: ["master", "diploma-thesis"]
+  pull_request:
+    branches: ["master", "diploma-thesis"]
+  workflow_dispatch:
+
+jobs:
+  run:
+    uses: RationAI/.github/.github/workflows/pytest.yml@main
