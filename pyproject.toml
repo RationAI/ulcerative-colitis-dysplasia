@@ -38,4 +38,5 @@ ratiopath = { git = "https://github.com/RationAI/ratiopath.git" }
 
 [dependency-groups]
 dev = ["mypy", "ruff", "ipykernel"]
+tests = ["pytest", "pytest-cov"]
 job = ["rationai-kube-jobs"]
