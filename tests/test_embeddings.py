@@ -3,16 +3,18 @@
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 from datasets import Dataset
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader
 
 from ml.data.datasets.embeddings import (
     SlideEmbeddings,
     TileEmbeddings,
+    cap_negatives,
     labelled_tile_table,
 )
 from ml.data.datasets.labels import LabelConfig
@@ -160,3 +162,83 @@ def test_test_final_is_refused_before_download(monkeypatch: pytest.MonkeyPatch) 
     )
     with pytest.raises(PermissionError):
         TileEmbeddings("test_final", "mlflow-artifacts:/x/test_final", CONFIG)
+
+
+# --- negative cap -----------------------------------------------------------------
+
+
+def _reference_subsample_per_slide(
+    rows: np.ndarray, names: np.ndarray, cap: int | None, rng: np.random.Generator
+) -> np.ndarray:
+    """Verbatim from scripts/huncrc/within_slide_cv.py at 8b5955c (runs A-E)."""
+    if cap is None:
+        return np.sort(rows)
+    keep = []
+    for n in np.unique(names[rows]):
+        r = rows[names[rows] == n]
+        keep.append(r if len(r) <= cap else rng.choice(r, cap, replace=False))
+    return np.sort(np.concatenate(keep)) if keep else rows[:0]
+
+
+def _slides(seed: int = 0) -> list[SlideEmbeddings]:
+    """Slides in no name order, labels shuffled within each, some under the cap."""
+    rng = np.random.default_rng(seed)
+    slides = []
+    for name, n_pos, n_neg in [
+        ("007", 2, 9),
+        ("002", 0, 12),
+        ("011", 4, 2),
+        ("005", 3, 3),
+        ("001", 1, 7),
+    ]:
+        label = rng.permutation([1] * n_pos + [0] * n_neg)
+        n = len(label)
+        tiles = Dataset.from_dict(
+            {"x": list(range(n)), "y": [0] * n, "label": label.tolist()}
+            | {"embedding": [[float(i)] for i in range(n)]}
+        )
+        slides.append(SlideEmbeddings(name, tiles))
+    return slides
+
+
+def _rows(slides: list[SlideEmbeddings]) -> list[tuple[str, int]]:
+    return [(d.slide, x) for d in slides for x in d.tiles["x"]]
+
+
+@pytest.mark.parametrize("val_fold", range(5))
+def test_cap_keeps_the_reference_rows(val_fold: int) -> None:
+    slides = _slides()
+    keys = np.array(_rows(slides), dtype=object)
+    names = keys[:, 0].astype(str)
+    labels = np.concatenate([np.asarray(d.tiles["label"]) for d in slides])
+    rng = np.random.default_rng([0, val_fold])
+    negatives = _reference_subsample_per_slide(
+        np.flatnonzero(labels == 0), names, 3, rng
+    )
+    expected = np.sort(np.concatenate([np.flatnonzero(labels == 1), negatives]))
+    expected_rows = sorted(map(tuple, keys[expected].tolist()))
+
+    capped = cap_negatives(slides, cap=3, cap_seed=0, val_fold=val_fold)
+    assert [d.slide for d in capped] == ["001", "002", "005", "007", "011"]
+    assert _rows(capped) == expected_rows
+
+
+def test_cap_keeps_positives_and_small_slides() -> None:
+    slides = _slides()
+    capped = {d.slide: d for d in cap_negatives(slides, cap=3, cap_seed=0, val_fold=0)}
+    for d in slides:
+        label = np.asarray(d.tiles["label"])
+        out = np.asarray(capped[d.slide].tiles["label"])
+        assert (out == 1).sum() == (label == 1).sum()
+        assert (out == 0).sum() == min((label == 0).sum(), 3)
+        if (label == 0).sum() <= 3:
+            assert capped[d.slide] is d
+
+
+def test_cap_is_drawn_once() -> None:
+    capped = cap_negatives(_slides(), cap=3, cap_seed=0, val_fold=1)
+    loader: DataLoader[Any] = DataLoader(ConcatDataset(capped), shuffle=True)
+    epochs = [sorted((m["slide"][0], int(m["x"])) for _, _, m in loader) for _ in "ab"]
+    assert epochs[0] == epochs[1] == sorted(_rows(capped))
+    again = cap_negatives(_slides(), cap=3, cap_seed=0, val_fold=1)
+    assert _rows(again) == _rows(capped)

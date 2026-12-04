@@ -3,12 +3,18 @@
 from collections.abc import Iterable
 from pathlib import Path
 
+import numpy as np
 import torch
 from datasets import Dataset
 from rationai.mlkit.data.datasets import MetaTiledSlides, SlidesTilesLoader
 from torch.utils.data import Dataset as TorchDataset
 
-from ml.data.datasets.labels import LabelConfig, assign_labels, labelled_tiles
+from ml.data.datasets.labels import (
+    NEGATIVE,
+    LabelConfig,
+    assign_labels,
+    labelled_tiles,
+)
 from ml.data.splits import check_splits
 from ml.typing import Sample, TileMetadata
 
@@ -45,6 +51,29 @@ class SlideEmbeddings(TorchDataset[Sample]):
             torch.tensor([tile["label"]], dtype=torch.float32),
             TileMetadata(slide=self.slide, x=tile["x"], y=tile["y"]),
         )
+
+
+def cap_negatives(
+    slides: Iterable[SlideEmbeddings], cap: int, cap_seed: int, val_fold: int
+) -> list[SlideEmbeddings]:
+    """At most ``cap`` random negatives per training slide; positives are all kept.
+
+    Called once per validation fold, before the first epoch, so every epoch
+    sees the same tiles. Slides are taken in name order and a slide's negatives
+    in table order, both of which decide the draw from
+    ``default_rng([cap_seed, val_fold])``.
+    """
+    rng = np.random.default_rng([cap_seed, val_fold])
+    capped = []
+    for ds in sorted(slides, key=lambda d: d.slide):
+        label = np.asarray(ds.tiles["label"])
+        negatives = np.flatnonzero(label == NEGATIVE)
+        if len(negatives) > cap:
+            keep = rng.choice(negatives, cap, replace=False)
+            rows = np.sort(np.concatenate([np.flatnonzero(label != NEGATIVE), keep]))
+            ds = SlideEmbeddings(ds.slide, ds.tiles.select(rows))
+        capped.append(ds)
+    return capped
 
 
 class TileEmbeddings(MetaTiledSlides[Sample]):
