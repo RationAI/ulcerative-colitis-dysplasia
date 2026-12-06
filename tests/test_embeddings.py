@@ -10,12 +10,15 @@ import torch
 from datasets import Dataset
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
+from sklearn.preprocessing import StandardScaler
 from torch.utils.data import ConcatDataset, DataLoader
 
 from ml.data.datasets.embeddings import (
     SlideEmbeddings,
     TileEmbeddings,
     cap_negatives,
+    class_weights,
+    fit_scaler,
     label_tile_table,
 )
 from ml.data.datasets.labels import LabelConfig, assign_labels, labelled_tiles
@@ -256,7 +259,7 @@ def _slides(seed: int = 0) -> list[SlideEmbeddings]:
         n = len(label)
         tiles = Dataset.from_dict(
             {"x": list(range(n)), "y": [0] * n, "label": label.tolist()}
-            | {"embedding": [[float(i)] for i in range(n)]}
+            | {"embedding": rng.random((n, 3)).tolist()}  # not exact in float32
         )
         slides.append(SlideEmbeddings(name, tiles))
     return slides
@@ -303,3 +306,48 @@ def test_cap_is_drawn_once() -> None:
     assert epochs[0] == epochs[1] == sorted(_rows(capped))
     again = cap_negatives(_slides(), cap=3, cap_seed=0, val_fold=1)
     assert _rows(again) == _rows(capped)
+
+
+# --- scaler and class weights ---------------------------------------------------
+
+
+def _embeddings(slides: list[SlideEmbeddings]) -> np.ndarray:
+    return np.concatenate(
+        [np.asarray(d.tiles["embedding"][:], dtype=np.float32) for d in slides]
+    )
+
+
+def test_scaler_is_fitted_on_the_capped_training_tiles() -> None:
+    slides = _slides()
+    capped = cap_negatives(slides, cap=3, cap_seed=0, val_fold=0)
+    scaler = fit_scaler(capped, batch_size=2)
+    # one fit on the same float32 rows; only the float64 summation order differs
+    expected = StandardScaler().fit(_embeddings(capped))
+    assert scaler.n_samples_seen_ == expected.n_samples_seen_ == 24
+    np.testing.assert_allclose(scaler.mean_, expected.mean_, rtol=1e-12)
+    np.testing.assert_allclose(scaler.var_, expected.var_, rtol=1e-12)
+    np.testing.assert_allclose(scaler.scale_, expected.scale_, rtol=1e-12)
+    uncapped = StandardScaler().fit(_embeddings(slides))
+    assert not np.allclose(scaler.mean_, uncapped.mean_, rtol=1e-6)
+
+
+@pytest.mark.parametrize("dim", [1536, 2560])
+def test_scaler_takes_its_dimension_from_the_data(dim: int) -> None:
+    rows = np.random.default_rng(0).random((5, dim)).tolist()
+    tiles = Dataset.from_dict({"embedding": rows, "label": [1, 0, 0, 1, 0]})
+    scaler = fit_scaler([SlideEmbeddings("001", tiles)], batch_size=2)
+    assert scaler.mean_.shape == scaler.scale_.shape == (dim,)
+
+
+def test_class_weights_come_from_the_capped_training_labels() -> None:
+    capped = cap_negatives(_slides(), cap=3, cap_seed=0, val_fold=0)
+    # 10 positives, negatives 3 + 3 + 2 + 3 + 3 after the cap (33 before)
+    assert class_weights(capped) == (24 / (2 * 14), 24 / (2 * 10))
+    assert class_weights(_slides()) == (43 / (2 * 33), 43 / (2 * 10))
+    assert {type(w) for w in class_weights(capped)} == {float}
+
+
+def test_class_weights_need_both_classes() -> None:
+    tiles = Dataset.from_dict({"label": [0, 0]})
+    with pytest.raises(ValueError, match="both classes"):
+        class_weights([SlideEmbeddings("001", tiles)])

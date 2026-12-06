@@ -7,10 +7,12 @@ import numpy as np
 import torch
 from datasets import Dataset, concatenate_datasets
 from rationai.mlkit.data.datasets import MetaTiledSlides, SlidesTilesLoader
+from sklearn.preprocessing import StandardScaler
 from torch.utils.data import Dataset as TorchDataset
 
 from ml.data.datasets.labels import (
     NEGATIVE,
+    POSITIVE,
     LabelConfig,
     assign_labels,
     labelled_tiles,
@@ -80,6 +82,36 @@ def cap_negatives(
             ds = SlideEmbeddings(ds.slide, ds.tiles.select(rows))
         capped.append(ds)
     return capped
+
+
+def fit_scaler(slides: Iterable[SlideEmbeddings], batch_size: int) -> StandardScaler:
+    """``StandardScaler`` fitted batch by batch on the float32 embeddings of ``slides``.
+
+    Pass the training slides after the cap; the validation slides never.
+    """
+    scaler = StandardScaler()
+    for ds in slides:
+        tiles = ds.tiles.with_format("numpy", columns=["embedding"])
+        for batch in tiles.iter(batch_size):
+            scaler.partial_fit(np.asarray(batch["embedding"], dtype=np.float32))
+    return scaler
+
+
+def class_weights(slides: Iterable[SlideEmbeddings]) -> tuple[float, float]:
+    """``(w_neg, w_pos)`` with ``w = n / (2 * n_class)``: both classes weigh the same.
+
+    Pass the training slides after the cap.
+
+    Raises:
+        ValueError: If a class has no tile.
+    """
+    label = np.concatenate([np.asarray(ds.tiles["label"]) for ds in slides])
+    n_neg, n_pos = (label == NEGATIVE).sum(), (label == POSITIVE).sum()
+    if not n_neg or not n_pos:
+        raise ValueError(f"training needs both classes, got {n_neg=} {n_pos=}")
+    n = len(label)
+    # Python floats: numpy scalars would break a weights-only checkpoint load
+    return float(n / (2 * n_neg)), float(n / (2 * n_pos))
 
 
 class TileEmbeddings(MetaTiledSlides[Sample]):
