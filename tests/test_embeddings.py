@@ -170,7 +170,13 @@ def test_test_final_is_refused_before_download(monkeypatch: pytest.MonkeyPatch) 
 def _reference_subsample_per_slide(
     rows: np.ndarray, names: np.ndarray, cap: int | None, rng: np.random.Generator
 ) -> np.ndarray:
-    """Verbatim from scripts/huncrc/within_slide_cv.py at 8b5955c (runs A-E)."""
+    """Verbatim from scripts/huncrc/within_slide_cv.py at 8b5955c.
+
+    That is the cap of the exploration baseline (#23-26). Matching it is a
+    regression anchor for the procedure (seed, slide order, row order) on
+    synthetic labels, not a requirement on the selected tiles: with the new
+    labels the real negatives, and so the real selection, differ.
+    """
     if cap is None:
         return np.sort(rows)
     keep = []
