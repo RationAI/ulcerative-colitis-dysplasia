@@ -32,7 +32,7 @@ dependencies = [
 [tool.uv.sources]
 rationai-sdk = { git = "https://gitlab.ics.muni.cz/rationai/infrastructure/rationai-sdk-python.git" }
 rationai-kube-jobs = { git = "ssh://git@gitlab.ics.muni.cz/rationai/infrastructure/kube-jobs" }
-rationai-mlkit = { git = "https://github.com/RationAI/mlkit.git", rev = "51d1b52cdf4800962cf6f97a1cba1f72d78b8aa4" }
+rationai-mlkit = { git = "https://github.com/RationAI/mlkit.git", rev = "db38501bb363cd3d76c6a3d31bec702f16002dd1" }
 rationai-masks = { git = "https://gitlab.ics.muni.cz/rationai/digital-pathology/libraries/masks.git" }
 ratiopath = { git = "https://github.com/RationAI/ratiopath.git" }
 

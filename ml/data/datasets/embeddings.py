@@ -173,8 +173,8 @@ class TileEmbeddings(MetaTiledSlides[Sample]):
         )
 
     def generate_datasets(self) -> Iterable[SlideEmbeddings]:
-        # excluded tiles are dropped per slide: mlkit indexes the underlying
-        # Arrow table and would ignore the indices mapping of a filtered table
+        # excluded tiles are dropped per slide, so mlkit indexes the unfiltered
+        # table (mlkit before db38501 ignored a filtered table's indices mapping)
         slides = [
             SlideEmbeddings(
                 Path(path).stem, labelled_tiles(self.filter_tiles_by_slide(slide_id))

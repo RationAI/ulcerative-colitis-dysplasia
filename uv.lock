@@ -2943,7 +2943,7 @@ dependencies = [
 [[package]]
 name = "rationai-mlkit"
 version = "0.4.1"
-source = { git = "https://github.com/RationAI/mlkit.git?rev=51d1b52cdf4800962cf6f97a1cba1f72d78b8aa4#51d1b52cdf4800962cf6f97a1cba1f72d78b8aa4" }
+source = { git = "https://github.com/RationAI/mlkit.git?rev=db38501bb363cd3d76c6a3d31bec702f16002dd1#db38501bb363cd3d76c6a3d31bec702f16002dd1" }
 dependencies = [
     { name = "datasets" },
     { name = "gitpython" },
@@ -3743,7 +3743,7 @@ requires-dist = [
     { name = "pandas" },
     { name = "pyvips" },
     { name = "rationai-masks", git = "https://gitlab.ics.muni.cz/rationai/digital-pathology/libraries/masks.git" },
-    { name = "rationai-mlkit", git = "https://github.com/RationAI/mlkit.git?rev=51d1b52cdf4800962cf6f97a1cba1f72d78b8aa4" },
+    { name = "rationai-mlkit", git = "https://github.com/RationAI/mlkit.git?rev=db38501bb363cd3d76c6a3d31bec702f16002dd1" },
     { name = "rationai-sdk", git = "https://gitlab.ics.muni.cz/rationai/infrastructure/rationai-sdk-python.git" },
     { name = "ratiopath", git = "https://github.com/RationAI/ratiopath.git" },
     { name = "ray", extras = ["data"], specifier = ">=2.40.0" },
