@@ -84,16 +84,23 @@ def cap_negatives(
     return capped
 
 
-def fit_scaler(slides: Iterable[SlideEmbeddings], batch_size: int) -> StandardScaler:
+def fit_scaler(
+    slides: Iterable[SlideEmbeddings], batch_size: int, min_std: float
+) -> StandardScaler:
     """``StandardScaler`` fitted batch by batch on the float32 embeddings of ``slides``.
 
     Pass the training slides after the cap; the validation slides never.
+    Dimensions whose std is below ``min_std`` get ``scale_`` 1.0: sklearn does
+    that only for an exactly constant column (up to float rounding), so a dead
+    dimension with std ~1e-9 would be divided by almost zero and become the
+    largest feature.
     """
     scaler = StandardScaler()
     for ds in slides:
         tiles = ds.tiles.with_format("numpy", columns=["embedding"])
         for batch in tiles.iter(batch_size):
             scaler.partial_fit(np.asarray(batch["embedding"], dtype=np.float32))
+    scaler.scale_[np.sqrt(scaler.var_) < min_std] = 1.0
     return scaler
 
 

@@ -320,7 +320,7 @@ def _embeddings(slides: list[SlideEmbeddings]) -> np.ndarray:
 def test_scaler_is_fitted_on_the_capped_training_tiles() -> None:
     slides = _slides()
     capped = cap_negatives(slides, cap=3, cap_seed=0, val_fold=0)
-    scaler = fit_scaler(capped, batch_size=2)
+    scaler = fit_scaler(capped, batch_size=2, min_std=1e-8)
     # one fit on the same float32 rows; only the float64 summation order differs
     expected = StandardScaler().fit(_embeddings(capped))
     assert scaler.n_samples_seen_ == expected.n_samples_seen_ == 24
@@ -335,8 +335,25 @@ def test_scaler_is_fitted_on_the_capped_training_tiles() -> None:
 def test_scaler_takes_its_dimension_from_the_data(dim: int) -> None:
     rows = np.random.default_rng(0).random((5, dim)).tolist()
     tiles = Dataset.from_dict({"embedding": rows, "label": [1, 0, 0, 1, 0]})
-    scaler = fit_scaler([SlideEmbeddings("001", tiles)], batch_size=2)
+    scaler = fit_scaler([SlideEmbeddings("001", tiles)], batch_size=2, min_std=1e-8)
     assert scaler.mean_.shape == scaler.scale_.shape == (dim,)
+
+
+def test_scaler_does_not_blow_up_a_dead_dimension() -> None:
+    # columns: normal, dead (std ~1e-9), constant, small but alive (std ~1e-6)
+    rng = np.random.default_rng(0)
+    columns = np.array([1.0, 1e-9, 0.0, 1e-6]) * rng.normal(size=(1000, 4))
+    columns[:, 2] += 2
+    rows = columns.astype(np.float32)
+    tiles = Dataset.from_dict({"embedding": rows.tolist(), "label": [0] * 1000})
+    slides = [SlideEmbeddings("001", tiles)]
+    plain = StandardScaler().fit(rows)
+    assert plain.scale_[1] < 1e-8 and plain.scale_[2] == 1.0  # sklearn alone
+    scaler = fit_scaler(slides, batch_size=128, min_std=1e-8)
+    assert scaler.scale_[1] == scaler.scale_[2] == 1.0
+    for alive in (0, 3):
+        np.testing.assert_allclose(scaler.scale_[alive], plain.scale_[alive], rtol=1e-6)
+    assert fit_scaler(slides, batch_size=128, min_std=0.0).scale_[1] < 1e-8
 
 
 def test_class_weights_come_from_the_capped_training_labels() -> None:
