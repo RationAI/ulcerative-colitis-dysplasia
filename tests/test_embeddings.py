@@ -188,6 +188,7 @@ def test_samples_keep_their_metadata_label_and_float32(tmp_path: Path) -> None:
     seen = {}
     for embedding, label, meta in (ds[i] for i in range(len(ds))):
         assert embedding.dtype == label.dtype == torch.float32
+        assert embedding.shape == (3,) and label.shape == (1,)
         assert embedding.tolist()[:2] == [int(meta["slide"]), meta["x"] + 0.5]
         assert embedding[2].item() == torch.tensor(1 / 3, dtype=torch.float32).item()
         seen[meta["slide"], meta["x"], meta["y"]] = int(label.item())
