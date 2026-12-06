@@ -18,7 +18,7 @@ from ml.data.datasets.labels import (
     labelled_tiles,
 )
 from ml.data.splits import check_splits
-from ml.typing import Sample, TileMetadata
+from ml.typing import PredictMetadata, PredictSample, Sample, TileMetadata
 
 
 def label_tile_table(
@@ -121,6 +121,19 @@ def class_weights(slides: Iterable[SlideEmbeddings]) -> tuple[float, float]:
     return float(n / (2 * n_neg)), float(n / (2 * n_pos))
 
 
+def _load_split(
+    split: str, uri: str, labels: LabelConfig, cache_dir: str, val_fold: int | None
+) -> tuple[Dataset, Dataset]:
+    """The slide table and the tile table with ``label`` and ``reason``."""
+    check_splits([split])
+    slides, tiles = SlidesTilesLoader.load_slides_and_tiles(
+        [], [uri], {"path": "parquet", "split": "train", "cache_dir": cache_dir}
+    )
+    if val_fold is not None and val_fold not in set(slides["fold"]):
+        raise ValueError(f"no slide of {split} is in fold {val_fold}")
+    return slides, label_tile_table(split, tiles, slides, labels)
+
+
 class TileEmbeddings(MetaTiledSlides[Sample]):
     """The labelled tile embeddings of one fold side, one dataset per slide.
 
@@ -155,13 +168,9 @@ class TileEmbeddings(MetaTiledSlides[Sample]):
         self.validation = validation
         self.neg_cap = neg_cap
         self.cap_seed = cap_seed
-        slides, tiles = SlidesTilesLoader.load_slides_and_tiles(
-            [], [uri], {"path": "parquet", "split": "train", "cache_dir": cache_dir}
+        super().__init__(
+            slides_and_tiles=_load_split(split, uri, labels, cache_dir, val_fold)
         )
-        if val_fold not in set(slides["fold"]):
-            raise ValueError(f"no slide of {split} is in fold {val_fold}")
-        tiles = label_tile_table(split, tiles, slides, labels)
-        super().__init__(slides_and_tiles=(slides, tiles))
 
     def generate_datasets(self) -> Iterable[SlideEmbeddings]:
         # excluded tiles are dropped per slide: mlkit indexes the underlying
@@ -178,3 +187,71 @@ class TileEmbeddings(MetaTiledSlides[Sample]):
         if self.neg_cap is None:
             return slides
         return cap_negatives(slides, self.neg_cap, self.cap_seed, self.val_fold)
+
+
+class SlidePredictEmbeddings(TorchDataset[PredictSample]):
+    """Every tile of one slide, with its label and reason as metadata."""
+
+    def __init__(self, slide: str, tiles: Dataset) -> None:
+        self.slide = slide
+        self.tiles = tiles
+
+    def __len__(self) -> int:
+        return len(self.tiles)
+
+    def __getitem__(self, idx: int) -> PredictSample:
+        tile = self.tiles[idx]
+        return (
+            torch.tensor(tile["embedding"], dtype=torch.float32),
+            PredictMetadata(
+                slide=self.slide,
+                x=tile["x"],
+                y=tile["y"],
+                label=tile["label"],
+                reason=tile["reason"],
+            ),
+        )
+
+
+class TileEmbeddingsPredict(MetaTiledSlides[PredictSample]):
+    """Every tile to predict on, one dataset per slide, never capped.
+
+    The slides of ``val_fold``, or the whole split when it is None. Tiles keep
+    label -1 and their ``reason``, so the evaluation can report excluded tiles
+    such as carcinoma. Slides excluded by the label config (``excluded_slide``)
+    are outside the protocol and skipped unless ``include_excluded_slides``.
+
+    Raises:
+        PermissionError: If ``split`` is test_final, before anything is
+            downloaded.
+        ValueError: If no slide is in ``val_fold``.
+    """
+
+    def __init__(
+        self,
+        split: str,
+        uri: str,
+        labels: LabelConfig,
+        val_fold: int | None,
+        include_excluded_slides: bool,
+        cache_dir: str,
+    ) -> None:
+        self.val_fold = val_fold
+        self.include_excluded_slides = include_excluded_slides
+        super().__init__(
+            slides_and_tiles=_load_split(split, uri, labels, cache_dir, val_fold)
+        )
+
+    def generate_datasets(self) -> Iterable[SlidePredictEmbeddings]:
+        # the whole split needs no fold column (test_preliminary has no folds)
+        whole = [None] * len(self.slides)
+        folds = whole if self.val_fold is None else self.slides["fold"]
+        for slide_id, path, fold in zip(
+            self.slides["id"], self.slides["path"], folds, strict=True
+        ):
+            if fold != self.val_fold:
+                continue
+            tiles = self.filter_tiles_by_slide(slide_id)
+            if not self.include_excluded_slides and "excluded_slide" in tiles["reason"]:
+                continue
+            yield SlidePredictEmbeddings(Path(path).stem, tiles)

@@ -3,12 +3,14 @@
 from typing import Any, cast
 
 import torch
+from hydra.utils import instantiate
 from omegaconf import DictConfig
 from torch import Tensor
+from torch.utils.data import DataLoader
 
 from ml.data.data_module import DataModule
 from ml.data.datasets.embeddings import SlideEmbeddings, class_weights, fit_scaler
-from ml.typing import Input
+from ml.typing import Input, PredictInput
 
 
 class TileDataModule(DataModule):
@@ -18,7 +20,8 @@ class TileDataModule(DataModule):
     tiles after the negative cap. Both are part of ``state_dict``, so a
     standalone ``validate`` takes them from the checkpoint. Lightning restores
     the state only after ``setup``, so the scaler is applied, and its absence
-    detected, in ``on_after_batch_transfer``.
+    detected, in ``on_after_batch_transfer``. ``predict`` gives one loader
+    per slide with ``predict_num_workers`` workers.
     """
 
     def __init__(
@@ -27,16 +30,20 @@ class TileDataModule(DataModule):
         num_workers: int = 0,
         *,
         min_std: float,
+        predict_num_workers: int,
         **datasets: DictConfig,
     ) -> None:
         super().__init__(batch_size, num_workers, **datasets)
         self.min_std = min_std
+        self.predict_num_workers = predict_num_workers
         self.mean: Tensor | None = None
         self.scale: Tensor | None = None
         self.class_weights: tuple[float, float] | None = None
 
     def setup(self, stage: str) -> None:
         super().setup(stage)
+        if stage == "predict":
+            self.predict = instantiate(self.datasets["predict"])
         if stage == "fit":
             train = cast("list[SlideEmbeddings]", self.train.datasets)
             scaler = fit_scaler(train, self.batch_size, self.min_std)
@@ -44,19 +51,35 @@ class TileDataModule(DataModule):
             self.scale = torch.from_numpy(scaler.scale_).float()
             self.class_weights = class_weights(train)
 
-    def on_after_batch_transfer(self, batch: Input, dataloader_idx: int) -> Input:
+    def predict_dataloader(self) -> list[DataLoader[Any]]:
+        # one loader per slide, as in the reference repos; with a loader per
+        # slide, workers are not kept alive between them
+        return [
+            DataLoader(
+                dataset,
+                batch_size=self.batch_size,
+                num_workers=self.predict_num_workers,
+                persistent_workers=False,
+            )
+            for dataset in self.predict.datasets
+        ]
+
+    def on_after_batch_transfer[B: (Input, PredictInput)](
+        self, batch: B, dataloader_idx: int
+    ) -> B:
         if self.mean is None or self.scale is None:
             raise RuntimeError(
                 "no scaler: run fit, or load a checkpoint that holds the "
                 f"{type(self).__qualname__} state"
             )
-        embedding, label, metadata = batch
+        embedding = batch[0]
         if self.mean.device != embedding.device:
             self.mean = self.mean.to(embedding.device)
             self.scale = self.scale.to(embedding.device)
         # applied by hand, not with StandardScaler.transform(): with_mean and
         # with_std of the scaler have no effect here
-        return (embedding - self.mean) / self.scale, label, metadata
+        scaled = (embedding - self.mean) / self.scale
+        return cast("B", (scaled, *batch[1:]))
 
     def state_dict(self) -> dict[str, Any]:
         if self.mean is None or self.scale is None:
