@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from datasets import Dataset
+from datasets import Dataset, concatenate_datasets
 from rationai.mlkit.data.datasets import MetaTiledSlides, SlidesTilesLoader
 from torch.utils.data import Dataset as TorchDataset
 
@@ -19,19 +19,25 @@ from ml.data.splits import check_splits
 from ml.typing import Sample, TileMetadata
 
 
-def labelled_tile_table(
+def label_tile_table(
     split: str, tiles: Dataset, slides: Dataset, config: LabelConfig
 ) -> Dataset:
-    """The tiles of ``split`` with ``label`` 0 or 1; excluded tiles are dropped.
+    """Every tile of ``split`` with ``label`` (1, 0 or -1) and ``reason``.
 
     ``tiles`` and ``slides`` are the split's tile and slide tables (see
-    ``assign_labels``).
+    ``assign_labels``). Labels need the coverage columns and the slide table,
+    not the embedding, so ``assign_labels`` runs without ``embedding`` and its
+    two columns are joined back; the embeddings are never copied.
 
     Raises:
         PermissionError: If ``split`` is test_final, before any tile is read.
     """
     check_splits([split])
-    return labelled_tiles(assign_labels(tiles, slides, config))
+    columns = [c for c in tiles.column_names if c != "embedding"]
+    labels = assign_labels(tiles.select_columns(columns), slides, config)
+    return concatenate_datasets(
+        [tiles, labels.select_columns(["label", "reason"])], axis=1
+    )
 
 
 class SlideEmbeddings(TorchDataset[Sample]):
@@ -92,15 +98,16 @@ class TileEmbeddings(MetaTiledSlides[Sample]):
         slides, tiles = SlidesTilesLoader.load_slides_and_tiles(
             [], [uri], {"path": "parquet", "split": "train"}
         )
-        tiles = labelled_tile_table(split, tiles, slides, labels)
-        # mlkit indexes slides on the underlying Arrow table, which still holds
-        # the dropped tiles until the filter's indices mapping is flattened
-        tiles = tiles.flatten_indices()
+        tiles = label_tile_table(split, tiles, slides, labels)
         super().__init__(slides_and_tiles=(slides, tiles))
 
     def generate_datasets(self) -> Iterable[SlideEmbeddings]:
+        # excluded tiles are dropped per slide: mlkit indexes the underlying
+        # Arrow table and would ignore the indices mapping of a filtered table
         return (
-            SlideEmbeddings(Path(path).stem, self.filter_tiles_by_slide(slide_id))
+            SlideEmbeddings(
+                Path(path).stem, labelled_tiles(self.filter_tiles_by_slide(slide_id))
+            )
             for slide_id, path in zip(
                 self.slides["id"], self.slides["path"], strict=True
             )

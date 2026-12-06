@@ -16,9 +16,9 @@ from ml.data.datasets.embeddings import (
     SlideEmbeddings,
     TileEmbeddings,
     cap_negatives,
-    labelled_tile_table,
+    label_tile_table,
 )
-from ml.data.datasets.labels import LabelConfig
+from ml.data.datasets.labels import LabelConfig, assign_labels, labelled_tiles
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -69,7 +69,7 @@ def _tiles(cases: list[tuple[dict[str, Any], int | None]] = CASES) -> Dataset:
 
 @pytest.mark.parametrize("split", ["train", "test_preliminary"])
 def test_labels_follow_pr1_rules(split: str) -> None:
-    out = labelled_tile_table(split, _tiles(), SLIDES, CONFIG)
+    out = labelled_tiles(label_tile_table(split, _tiles(), SLIDES, CONFIG))
     expected = [(t["slide_id"], t["x"], lab) for t, lab in CASES if lab is not None]
     assert list(zip(out["slide_id"], out["x"], out["label"], strict=True)) == expected
 
@@ -77,7 +77,7 @@ def test_labels_follow_pr1_rules(split: str) -> None:
 def test_test_final_fails_before_reading_tiles() -> None:
     unreadable: Any = object()  # any read of it would fail differently
     with pytest.raises(PermissionError):
-        labelled_tile_table("test_final", unreadable, unreadable, CONFIG)
+        label_tile_table("test_final", unreadable, unreadable, CONFIG)
 
 
 def test_old_coverage_column_names_fail() -> None:
@@ -86,15 +86,7 @@ def test_old_coverage_column_names_fail() -> None:
         {"lowgrade_dysplasia": "LG Dysplasia", "highgrade_dysplasia": "HG Dysplasia"}
     )
     with pytest.raises(KeyError):
-        labelled_tile_table("train", tiles, SLIDES, CONFIG)
-
-
-def test_excluded_tile_never_reaches_a_batch() -> None:
-    out = labelled_tile_table("train", _tiles(CASES * 50), SLIDES, CONFIG)
-    loader = DataLoader(out.with_format("torch", columns=["label"]), batch_size=7)
-    labels = [int(v) for batch in loader for v in batch["label"]]
-    assert set(labels) == {0, 1}
-    assert len(labels) == 50 * sum(lab is not None for _, lab in CASES)
+        label_tile_table("train", tiles, SLIDES, CONFIG)
 
 
 # --- per-slide datasets ---------------------------------------------------------
@@ -127,6 +119,32 @@ def hf_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import datasets.config
 
     monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "hf")
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_excluded_tile_never_reaches_a_batch(tmp_path: Path) -> None:
+    ds = TileEmbeddings("train", _write_split(tmp_path / "t", CASES * 50), CONFIG)
+    loader: DataLoader[Any] = DataLoader(ds, batch_size=7)
+    labels = [int(v) for _, label, _ in loader for v in label]
+    assert set(labels) == {0, 1}
+    assert len(labels) == 50 * sum(lab is not None for _, lab in CASES)
+
+
+def test_labelling_never_reads_embeddings(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ml.data.datasets.embeddings as module
+
+    seen: list[str] = []
+
+    def spy(tiles: Dataset, *args: Any) -> Dataset:
+        seen.extend(tiles.column_names)
+        return assign_labels(tiles, *args)
+
+    monkeypatch.setattr(module, "assign_labels", spy)
+    tiles = _tiles().add_column("embedding", [[float(i)] for i in range(len(CASES))])
+    out = label_tile_table("train", tiles, SLIDES, CONFIG)
+    assert seen and "embedding" not in seen
+    assert out.column_names == [*tiles.column_names, "label", "reason"]
+    assert out["embedding"][:] == tiles["embedding"][:]
 
 
 @pytest.mark.usefixtures("hf_cache")
