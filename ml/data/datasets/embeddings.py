@@ -122,32 +122,59 @@ def class_weights(slides: Iterable[SlideEmbeddings]) -> tuple[float, float]:
 
 
 class TileEmbeddings(MetaTiledSlides[Sample]):
-    """The labelled tile embeddings of one split, one dataset per slide.
+    """The labelled tile embeddings of one fold side, one dataset per slide.
 
     ``uri`` is the split's artifact with ``slides/`` and ``tiles/``; the tile
-    table carries the coverage columns and ``embedding``.
+    table carries the coverage columns and ``embedding``. With ``validation``
+    the dataset holds the slides of ``val_fold``, otherwise all other slides
+    of the split. ``neg_cap`` caps the negatives per slide (see
+    ``cap_negatives``); validation is never capped. HF writes its Arrow copy
+    of the tables to ``cache_dir``.
 
     Raises:
         PermissionError: If ``split`` is test_final, before anything is
             downloaded.
+        ValueError: If validation is capped or no slide is in ``val_fold``.
     """
 
-    def __init__(self, split: str, uri: str, labels: LabelConfig) -> None:
+    def __init__(
+        self,
+        split: str,
+        uri: str,
+        labels: LabelConfig,
+        val_fold: int,
+        validation: bool,
+        neg_cap: int | None,
+        cap_seed: int,
+        cache_dir: str,
+    ) -> None:
         check_splits([split])
+        if validation and neg_cap is not None:
+            raise ValueError("validation tiles are never capped")
+        self.val_fold = val_fold
+        self.validation = validation
+        self.neg_cap = neg_cap
+        self.cap_seed = cap_seed
         slides, tiles = SlidesTilesLoader.load_slides_and_tiles(
-            [], [uri], {"path": "parquet", "split": "train"}
+            [], [uri], {"path": "parquet", "split": "train", "cache_dir": cache_dir}
         )
+        if val_fold not in set(slides["fold"]):
+            raise ValueError(f"no slide of {split} is in fold {val_fold}")
         tiles = label_tile_table(split, tiles, slides, labels)
         super().__init__(slides_and_tiles=(slides, tiles))
 
     def generate_datasets(self) -> Iterable[SlideEmbeddings]:
         # excluded tiles are dropped per slide: mlkit indexes the underlying
         # Arrow table and would ignore the indices mapping of a filtered table
-        return (
+        slides = [
             SlideEmbeddings(
                 Path(path).stem, labelled_tiles(self.filter_tiles_by_slide(slide_id))
             )
-            for slide_id, path in zip(
-                self.slides["id"], self.slides["path"], strict=True
+            for slide_id, path, fold in zip(
+                self.slides["id"], self.slides["path"], self.slides["fold"], strict=True
             )
-        )
+            if (fold == self.val_fold) == self.validation
+        ]
+        if self.neg_cap is None:
+            return slides
+        return cap_negatives(slides, self.neg_cap, self.cap_seed, self.val_fold)

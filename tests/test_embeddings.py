@@ -31,15 +31,18 @@ CLASSES = (*CONFIG.positive.classes, *CONFIG.negative.classes, *CONFIG.exclude.c
 
 SLIDES = Dataset.from_dict(
     {
-        "id": ["s1", "s2", "s3", "s4"],
-        "path": ["/d/001.mrxs", "/d/002.mrxs", "/d/043.mrxs", "/d/004.mrxs"],
-        "category": ["adenoma", "negative", "negative", "adenoma"],
+        "id": ["s1", "s2", "s3", "s4", "s5"],
+        "path": [f"/d/{n}.mrxs" for n in ("001", "002", "043", "004", "005")],
+        "category": ["adenoma", "negative", "negative", "adenoma", "negative"],
         "polyp_type": [
             "tubular_adenoma",
             "Not_applicable",
             "Not_applicable",
             "sessile_serrated",
+            "Not_applicable",
         ],
+        # the tests read the training side of val_fold 1, i.e. slides 001-004
+        "fold": [0, 0, 0, 0, 1],
     }
 )
 
@@ -117,6 +120,20 @@ def _write_split(
     return str(root)
 
 
+def _train_side(uri: str, labels: LabelConfig = CONFIG) -> TileEmbeddings:
+    """Slides 001-004 uncapped: the training side of val_fold 1."""
+    return TileEmbeddings(
+        "train",
+        uri,
+        labels,
+        val_fold=1,
+        validation=False,
+        neg_cap=None,
+        cap_seed=0,
+        cache_dir=str(Path(uri).parent / "hf"),
+    )
+
+
 @pytest.fixture
 def hf_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import datasets.config
@@ -126,7 +143,7 @@ def hf_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.usefixtures("hf_cache")
 def test_excluded_tile_never_reaches_a_batch(tmp_path: Path) -> None:
-    ds = TileEmbeddings("train", _write_split(tmp_path / "t", CASES * 50), CONFIG)
+    ds = _train_side(_write_split(tmp_path / "t", CASES * 50))
     loader: DataLoader[Any] = DataLoader(ds, batch_size=7)
     labels = [int(v) for _, label, _ in loader for v in label]
     assert set(labels) == {0, 1}
@@ -152,7 +169,7 @@ def test_labelling_never_reads_embeddings(monkeypatch: pytest.MonkeyPatch) -> No
 
 @pytest.mark.usefixtures("hf_cache")
 def test_one_dataset_per_slide(tmp_path: Path) -> None:
-    ds = TileEmbeddings("train", _write_split(tmp_path / "train", CASES), CONFIG)
+    ds = _train_side(_write_split(tmp_path / "train", CASES))
     slides = [d for d in ds.datasets if isinstance(d, SlideEmbeddings)]
     sizes = {d.slide: len(d) for d in slides}
     assert len(slides) == len(ds.datasets)
@@ -162,7 +179,7 @@ def test_one_dataset_per_slide(tmp_path: Path) -> None:
 
 @pytest.mark.usefixtures("hf_cache")
 def test_samples_keep_their_metadata_label_and_float32(tmp_path: Path) -> None:
-    ds = TileEmbeddings("train", _write_split(tmp_path / "train", CASES), CONFIG)
+    ds = _train_side(_write_split(tmp_path / "train", CASES))
     expected = {
         (t["slide_id"].replace("s", "00"), t["x"], t["y"]): lab
         for t, lab in CASES
@@ -180,7 +197,7 @@ def test_samples_keep_their_metadata_label_and_float32(tmp_path: Path) -> None:
 @pytest.mark.usefixtures("hf_cache")
 @pytest.mark.parametrize("dim", [1536, 2560])  # prov-gigapath, Virchow2
 def test_embedding_dimension_comes_from_the_data(tmp_path: Path, dim: int) -> None:
-    ds = TileEmbeddings("train", _write_split(tmp_path / "t", CASES, dim), CONFIG)
+    ds = _train_side(_write_split(tmp_path / "t", CASES, dim))
     slides = [d for d in ds.datasets if isinstance(d, SlideEmbeddings)]
     capped = cap_negatives(slides, cap=1, cap_seed=0, val_fold=0)
     shapes = {tuple(d[i][0].shape) for d in capped for i in range(len(d))}
@@ -199,7 +216,7 @@ def test_label_config_is_a_parameter(tmp_path: Path) -> None:
         ("default", CONFIG),
         ("restricted", replace(CONFIG, negative=negative)),
     ]:
-        ds = TileEmbeddings("train", uri, config)
+        ds = _train_side(uri, config)
         labels[name] = {
             d.slide: list(d.tiles["label"])
             for d in ds.datasets
@@ -219,7 +236,16 @@ def test_test_final_is_refused_before_download(monkeypatch: pytest.MonkeyPatch) 
         download,
     )
     with pytest.raises(PermissionError):
-        TileEmbeddings("test_final", "mlflow-artifacts:/x/test_final", CONFIG)
+        TileEmbeddings(
+            "test_final",
+            "mlflow-artifacts:/x/test_final",
+            CONFIG,
+            val_fold=0,
+            validation=True,
+            neg_cap=None,
+            cap_seed=0,
+            cache_dir="unused",
+        )
 
 
 # --- negative cap -----------------------------------------------------------------
