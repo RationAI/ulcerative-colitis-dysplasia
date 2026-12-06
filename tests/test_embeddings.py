@@ -1,5 +1,6 @@
 """Unit tests for ml.data.datasets.embeddings -- synthetic datasets only."""
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -99,7 +100,9 @@ def test_excluded_tile_never_reaches_a_batch() -> None:
 # --- per-slide datasets ---------------------------------------------------------
 
 
-def _write_split(root: Path, cases: list[tuple[dict[str, Any], int | None]]) -> str:
+def _write_split(
+    root: Path, cases: list[tuple[dict[str, Any], int | None]], dim: int = 3
+) -> str:
     """Write a split artifact as preprocessing does: row shards, not per slide."""
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -108,7 +111,8 @@ def _write_split(root: Path, cases: list[tuple[dict[str, Any], int | None]]) -> 
     for tile, _ in cases:
         # the embedding encodes its own key, so metadata can be checked against it
         slide = int(tile["slide_id"][1:])
-        rows.append(tile | {"embedding": [float(slide), tile["x"] + 0.5, 1 / 3]})
+        key = [float(slide), tile["x"] + 0.5, 1 / 3]
+        rows.append(tile | {"embedding": key + [0.0] * (dim - len(key))})
     (root / "slides").mkdir(parents=True)
     (root / "tiles").mkdir()
     pq.write_table(pa.Table.from_pydict(SLIDES.to_dict()), root / "slides/0.parquet")
@@ -150,6 +154,39 @@ def test_samples_keep_their_metadata_label_and_float32(tmp_path: Path) -> None:
         assert embedding[2].item() == torch.tensor(1 / 3, dtype=torch.float32).item()
         seen[meta["slide"], meta["x"], meta["y"]] = int(label.item())
     assert seen == expected
+
+
+@pytest.mark.usefixtures("hf_cache")
+@pytest.mark.parametrize("dim", [1536, 2560])  # prov-gigapath, Virchow2
+def test_embedding_dimension_comes_from_the_data(tmp_path: Path, dim: int) -> None:
+    ds = TileEmbeddings("train", _write_split(tmp_path / "t", CASES, dim), CONFIG)
+    slides = [d for d in ds.datasets if isinstance(d, SlideEmbeddings)]
+    capped = cap_negatives(slides, cap=1, cap_seed=0, val_fold=0)
+    shapes = {tuple(d[i][0].shape) for d in capped for i in range(len(d))}
+    assert shapes == {(dim,)}
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_label_config_is_a_parameter(tmp_path: Path) -> None:
+    # the "Restricted" variant: adenoma slides are also safe for negatives
+    negative = replace(
+        CONFIG.negative, categories=(*(CONFIG.negative.categories or ()), "adenoma")
+    )
+    uri = _write_split(tmp_path / "train", CASES)
+    labels = {}
+    for name, config in [
+        ("default", CONFIG),
+        ("restricted", replace(CONFIG, negative=negative)),
+    ]:
+        ds = TileEmbeddings("train", uri, config)
+        labels[name] = {
+            d.slide: list(d.tiles["label"])
+            for d in ds.datasets
+            if isinstance(d, SlideEmbeddings)
+        }
+    assert labels["default"]["001"] == [1, 1]
+    assert labels["restricted"]["001"] == [1, 1, 0]  # normal tile on the adenoma
+    assert labels["default"]["002"] == labels["restricted"]["002"]
 
 
 def test_test_final_is_refused_before_download(monkeypatch: pytest.MonkeyPatch) -> None:
