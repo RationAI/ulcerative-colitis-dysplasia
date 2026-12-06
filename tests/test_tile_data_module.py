@@ -518,3 +518,52 @@ def test_predict_takes_the_scaler_from_the_checkpoint(tmp_path: Path) -> None:
     raw = torch.cat([b[0] for dl in restored.predict_dataloader() for b in dl])
     expected = (raw - fitted.mean) / fitted.scale  # type: ignore[operator]
     assert torch.allclose(torch.cat(probe.predicted), expected)
+
+
+# --- loader safety ----------------------------------------------------------------
+
+TRAIN_URI = "mlflow-artifacts:/1/run/artifacts/embeddings/train"
+TEST_URI = "mlflow-artifacts:/1/run/artifacts/embeddings/test_preliminary"
+
+
+def test_only_permitted_split_uris_are_downloaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = {
+        TRAIN_URI: _write_split(tmp_path / "train", excluded=True),
+        TEST_URI: _write_split(tmp_path / "test", excluded=True, folds=False),
+    }
+    downloaded = []
+
+    def download(artifact_uri: str) -> str:
+        downloaded.append(artifact_uri)
+        return local[artifact_uri]
+
+    monkeypatch.setattr(
+        "rationai.mlkit.data.datasets.slides_tiles_loader.download_artifacts",
+        download,
+    )
+    for predict in ("val_fold", "test_preliminary"):
+        data = _data_module(
+            f"'{TRAIN_URI}'",
+            tmp_path / "hf",
+            1,
+            3,
+            f"data/predict={predict}",
+            f"dataset.mlflow_uris.test_preliminary='{TEST_URI}'",
+        )
+        for stage in ("fit", "validate", "predict"):
+            data.setup(stage)
+    assert set(downloaded) == {TRAIN_URI, TEST_URI}
+    assert not any("test_final" in uri for uri in downloaded)
+
+
+def test_no_training_config_names_test_final() -> None:
+    files = [
+        *(REPO / "configs/data").rglob("*.yaml"),
+        *(REPO / "configs/dataset/huncrc/embeddings").rglob("*.yaml"),
+        REPO / "configs/labels/huncrc.yaml",
+    ]
+    assert len(files) >= 5
+    for f in files:  # comments may name it; to_yaml drops them
+        assert "test_final" not in OmegaConf.to_yaml(OmegaConf.load(f)), f
