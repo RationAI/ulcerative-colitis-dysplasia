@@ -1,5 +1,4 @@
 cohort: ikem
-annotation_format: empaia
 
 data_path: /mnt/data/IKEM/colon/IBD_AI/dysplasia
 project_path: /mnt/projects/inflammatory_bowel_disease/ulcerative_colitis_dysplasia

@@ -1,5 +1,4 @@
 cohort: huncrc
-annotation_format: qupath
 
 data_path: /mnt/data/Public/Public/colorectum/TCIA_HunCRC
 project_path: /mnt/projects/huncrc_dysplasia
