@@ -1,22 +1,5 @@
-from typing import TypedDict
+type Sample = ...  # TODO define the type returned by Dataset
 
-from torch import Tensor
+type Input = ...  # TODO define the model input type
 
-
-class Metadata(TypedDict):
-    slide_name: str
-    x: int
-    y: int
-
-
-class MetadataBatch(TypedDict):
-    slide_name: list[str]
-    x: Tensor
-    y: Tensor
-
-
-type Sample = tuple[Tensor, Tensor, Metadata]
-type PredictSample = tuple[Tensor, Metadata]
-
-type Input = tuple[Tensor, Tensor, MetadataBatch]
-type PredictInput = tuple[Tensor, MetadataBatch]
+type Outputs = ...  # TODO define the model output type

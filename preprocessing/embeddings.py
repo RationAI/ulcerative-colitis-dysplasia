@@ -1,140 +1,60 @@
 """Tile-embedding stage: crop each tiled region and run it through the embedding model.
 
-One stage for both cohorts; the model and its service come from the cohort
-config (``+experiment/preprocessing/embeddings=<cohort>``) -- IKEM runs
-Virchow2, HunCRC prov-gigapath (which resolutions each model is used at is
-decided by the rerun issues IBD-43 / IBD-44).
+One stage for both cohorts; the model and its service come from the config
+(``+experiment/preprocessing/embeddings=<model>``). The rationai-sdk is pinned
+to the commit (same as the ulcerative-colitis repo) whose ``AsyncClient`` has
+``models.embed_image`` -- it follows redirects by default and takes
+``models_base_url``, so the per-model service is passed there.
 
-    # job path -- reads the cohort's tiling_filtered from MLflow URIs and
-    # uploads the vectors
+    # job path
     uv run python -m preprocessing.embeddings +preprocessing=embeddings
 
-Ported from `feature/embeddings:preprocessing/embeddings.py` (PR #13) and the
-huncrc-branch version of it. Two deliberate deltas, each forced by the
-environment rather than a design choice:
-
-1. SELF-CONTAINED embed_image. The rationai-sdk pinned here has NO
-   ``models.embed_image`` -- only classify_image/segment_image. The call is
-   inlined below as httpx + lz4, matching the wire contract the newer SDK
-   documents (POST <svc>/<model>, body lz4.frame.compress(image.tobytes()),
-   request header ``x-output-dtype``, response lz4.frame.decompress(content)
-   reshaped by the ``x-output-shape`` response header).
-
-2. PER-SPLIT OUTPUT, LIKE THE OTHER STAGES. Each split is written as
-   ``{split}/slides/`` + ``{split}/tiles/`` (the tile table with an
-   ``embedding`` column) and logged as its own artifact
-   (``{mlflow_artifact_path}/{split}``). Training loads a split via
-   ``MetaTiledSlides(uris=${dataset.mlflow_uris.embeddings.<split>})``, so
-   splits it does not need (e.g. test_final) are never downloaded.
+Per-split output, like the other stages: each split is written as
+``{split}/slides/`` + ``{split}/tiles/`` (the tile table with an
+``embedding`` column) and logged as its own artifact
+(``{mlflow_artifact_path}/{split}``). Training loads a split via
+``MetaTiledSlides(uris=${dataset.mlflow_uris.embeddings.<model>.<split>})``,
+so splits it does not need (e.g. test_final) are never downloaded.
 """
 
-from __future__ import annotations
-
-import lz4.frame
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-import hydra
 import httpx
+import hydra
 import mlflow.artifacts
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 import ray
 from omegaconf import DictConfig
+from rationai import AsyncClient  # type: ignore[attr-defined]
 from rationai.mlkit import autolog, with_cli_args
 from rationai.mlkit.lightning.loggers import MLFlowLogger
 from ratiopath.tiling.read_slide_tiles import read_slide_tiles
 from ray.data.expressions import col
 
 
-#: A 224px slide tile is ~150 KB raw uint8 RGB; this bounds a hung replica, not a slow
-#: slide (each call is one small crop, not a per-slide job).
-CALL_TIMEOUT = 200.0
-
-
-async def embed_image(
-    client: httpx.AsyncClient, model: str, image: np.ndarray,
-    timeout: float = CALL_TIMEOUT,
-) -> np.ndarray:
-    """One tile -> embedding vector, mirroring the SDK's embed_image wire contract.
-
-    `image` is a uint8 RGB (H, W, 3) array from read_slide_tiles (background filled
-    white). The vector is decoded as float32 and reshaped by the x-output-shape header.
-    """
-    arr = np.ascontiguousarray(image, dtype=np.uint8)
-    data = lz4.frame.compress(arr.tobytes())
-    headers = {"x-output-dtype": "float32"}
-    r = await client.post(model, data=data, headers=headers, timeout=timeout)
-    r.raise_for_status()
-    buf = lz4.frame.decompress(r.content)
-    vec = np.frombuffer(buf, dtype=np.float32)
-    #: e.g. "x-output-shape: (2560,)" -> (2560,). The SDK evals the header verbatim.
-    shape = eval(r.headers["x-output-shape"])  # noqa: S307 -- SDK parity
-    return vec.reshape(shape)
-
-
 class EmbedTiles:
-    """Ray actor holding one httpx.AsyncClient; maps one tile row -> row + embedding."""
-
     def __init__(self, model: str, svc: str, concurrency: int) -> None:
-        #: follow_redirects is LOAD-BEARING: the Ray Serve router answers the
-        #: model's bare route with a 307 to the trailing-slash form, and httpx
-        #: defaults to NOT following it -- so every tile would raise 307 and the
-        #: whole run fails, even though the model is up.
-        self.client = httpx.AsyncClient(
-            base_url=svc.rstrip("/"),
-            follow_redirects=True,
-            limits=httpx.Limits(max_connections=concurrency,
-                                max_keepalive_connections=concurrency),
-            timeout=httpx.Timeout(CALL_TIMEOUT),
-        )
         self.model = model
+        self.client = AsyncClient(
+            models_base_url=svc,
+            limits=httpx.Limits(
+                max_connections=concurrency, max_keepalive_connections=concurrency
+            ),
+            timeout=200,
+        )
 
     async def __call__(self, row: dict[str, Any]) -> dict[str, Any]:
-        vec = await embed_image(self.client, self.model, row["tile"])
-        del row["tile"]
-        row["embedding"] = vec.tolist()
-        return row
-
-
-def crop_tiles(
-    tiles_enriched: pd.DataFrame, block_size: int
-) -> ray.data.Dataset:
-    """The tiling-geometry -> in-memory uint8-RGB-tile half.
-
-    Joins are assumed done by the caller (tiles carry path, x, y, tile_extent, level).
-    """
-    return (
-        ray.data.from_arrow(pa.Table.from_pandas(tiles_enriched, preserve_index=False))
-        .repartition(target_num_rows_per_block=block_size)
-        .with_column(
-            "tile",
-            read_slide_tiles(  # pyright: ignore[reportCallIssue]
-                col("path"), col("x"), col("y"),
-                col("tile_extent_x"), col("tile_extent_y"), col("level"),
-            ),
-            num_cpus=1,
-            memory=4 * 1024**3,
+        embedding = (
+            (await self.client.models.embed_image(self.model, row["tile"]))
+            .reshape(-1)
+            .tolist()
         )
-        .drop_columns(["path", "level", "tile_extent_x", "tile_extent_y"])
-    )
-
-
-def add_embedding_column(
-    ds: ray.data.Dataset, model: str, svc: str, concurrency: int
-) -> ray.data.Dataset:
-    """The crop -> embedding half."""
-    return ds.map(
-        EmbedTiles,  # pyright: ignore[reportArgumentType]
-        fn_constructor_args=(model, svc, concurrency),
-        compute=ray.data.ActorPoolStrategy(
-            max_size=4,
-            max_tasks_in_flight_per_actor=max(concurrency // 4, 1),
-        ),
-        max_concurrency=concurrency,
-    )
+        del row["tile"]
+        row["embedding"] = embedding
+        return row
 
 
 @with_cli_args(["+preprocessing=embeddings"])
@@ -144,18 +64,43 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
     model = str(config.model)
     svc = str(config.svc)
 
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with TemporaryDirectory() as tmpdir:
         for name, split_uri in config.dataset.mlflow_uris.tiling_filtered.items():
             folder = Path(mlflow.artifacts.download_artifacts(split_uri))
             slides = pd.read_parquet(folder / "slides")
             tiles = pd.read_parquet(folder / "tiles")
 
-            #: slides -> (path, level, tile_extent) exactly as IBD's slide_info.
-            slide_info = slides.set_index("id")[["path", "level", "tile_extent_x", "tile_extent_y"]]
+            slide_info = slides.set_index("id")[
+                ["path", "level", "tile_extent_x", "tile_extent_y"]
+            ]
             tiles_enriched = tiles.join(slide_info, on="slide_id")
 
-            ds = crop_tiles(tiles_enriched, int(config.block_size))
-            ds = add_embedding_column(ds, model, svc, int(config.concurrency))
+            ds = ray.data.from_arrow(
+                pa.Table.from_pandas(tiles_enriched, preserve_index=False)
+            ).repartition(target_num_rows_per_block=config.block_size)
+            ds = ds.with_column(
+                "tile",
+                read_slide_tiles(  # pyright: ignore[reportCallIssue]
+                    col("path"),
+                    col("x"),
+                    col("y"),
+                    col("tile_extent_x"),
+                    col("tile_extent_y"),
+                    col("level"),
+                ),
+                num_cpus=1,
+                memory=4 * 1024**3,
+            )
+            ds = ds.drop_columns(["path", "level", "tile_extent_x", "tile_extent_y"])
+            ds = ds.map(
+                EmbedTiles,  # pyright: ignore[reportArgumentType]
+                fn_constructor_args=(model, svc, int(config.concurrency)),
+                compute=ray.data.ActorPoolStrategy(
+                    max_size=4,
+                    max_tasks_in_flight_per_actor=max(int(config.concurrency) // 4, 1),
+                ),
+                max_concurrency=config.concurrency,
+            )
 
             #: Same layout as the tiling / filter stages: {split}/slides/ +
             #: {split}/tiles/, one artifact per split.

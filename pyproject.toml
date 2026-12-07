@@ -20,9 +20,6 @@ dependencies = [
     "rasterio",
     "httpx",
     "pyarrow",
-    "lz4",
-    "datasets",
-    "albumentationsx[headless]>=2.3.0",
     "tqdm",
     "mlflow>=3.10.1",
     "scikit-learn",
@@ -36,13 +33,11 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-#: Pinned to the commits PR #13 locked against -- the repo HEADs have moved on
-#: and no longer resolve together (mlkit HEAD wants ratiopath>=1.5.0).
-rationai-sdk = { git = "https://github.com/RationAI/rationai-sdk-python.git", rev = "3fb74c0f867432422dacde29ec5c0a4584af4830" }
+rationai-sdk = { git = "https://github.com/RationAI/rationai-sdk-python.git" }
 rationai-kube-jobs = { git = "ssh://git@gitlab.ics.muni.cz/rationai/infrastructure/kube-jobs" }
-rationai-mlkit = { git = "https://github.com/RationAI/mlkit.git", rev = "51d1b52cdf4800962cf6f97a1cba1f72d78b8aa4" }
+rationai-mlkit = { git = "https://github.com/RationAI/mlkit.git" }
 rationai-masks = { git = "https://gitlab.ics.muni.cz/rationai/digital-pathology/libraries/masks.git" }
-ratiopath = { git = "https://github.com/RationAI/ratiopath.git", rev = "888f17da72f4097340ab044784e0100a4eba0f08" }
+ratiopath = { git = "https://github.com/RationAI/ratiopath.git" }
 
 [dependency-groups]
 dev = ["mypy", "ruff", "ipykernel"]

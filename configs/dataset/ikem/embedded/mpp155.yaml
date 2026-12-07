@@ -4,6 +4,7 @@ defaults:
 
 mlflow_uris:
   embeddings:
-    train: mlflow-artifacts:/111/<EMBEDDING_RUN_L2>/artifacts/embeddings/train
-    test_preliminary: mlflow-artifacts:/111/<EMBEDDING_RUN_L2>/artifacts/embeddings/test_preliminary
-    test_final: mlflow-artifacts:/111/<EMBEDDING_RUN_L2>/artifacts/embeddings/test_final
+    virchow2:
+      train: mlflow-artifacts:/111/<EMBEDDING_RUN_VIRCHOW2_L2>/artifacts/embeddings/train
+      test_preliminary: mlflow-artifacts:/111/<EMBEDDING_RUN_VIRCHOW2_L2>/artifacts/embeddings/test_preliminary
+      test_final: mlflow-artifacts:/111/<EMBEDDING_RUN_VIRCHOW2_L2>/artifacts/embeddings/test_final
