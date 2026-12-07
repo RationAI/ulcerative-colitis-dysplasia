@@ -20,19 +20,19 @@ environment rather than a design choice:
    request header ``x-output-dtype``, response lz4.frame.decompress(content)
    reshaped by the ``x-output-shape`` response header).
 
-2. OUTPUT LAYOUT THE CONSUMER ACTUALLY READS. The training dataset
-   (``DysplasiaEmbeddingsDataset``) globs ``embeddings_dir/*.parquet`` where
-   ``embeddings_dir = ${project_path}/embeddings/${model}``, matching each
-   slide_id to a file by its filename stem. So this stage writes one parquet
-   per slide, named {stem}.parquet, directly under {output_dir}/{model}/.
-   Slide stems are unique across splits, so flattening splits into one dir is
-   unambiguous.
+2. PER-SPLIT OUTPUT, LIKE THE OTHER STAGES. Each split is written as
+   ``{split}/slides/`` + ``{split}/tiles/`` (the tile table with an
+   ``embedding`` column) and logged as its own artifact
+   (``{mlflow_artifact_path}/{split}``). Training loads a split via
+   ``MetaTiledSlides(uris=${dataset.mlflow_uris.embeddings.<split>})``, so
+   splits it does not need (e.g. test_final) are never downloaded.
 """
 
 from __future__ import annotations
 
 import lz4.frame
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import hydra
@@ -137,41 +137,37 @@ def add_embedding_column(
     )
 
 
-def write_per_slide(df: pd.DataFrame, id_to_stem: dict[str, str], out_dir: Path) -> None:
-    """One parquet per slide, named {stem}.parquet, so the training consumer's
-    glob("*.parquet") + stem match finds it. Keeps x, y, embedding + label columns."""
-    df = df.assign(stem=df["slide_id"].map(id_to_stem))
-    for stem, grp in df.groupby("stem"):
-        grp.to_parquet(out_dir / f"{stem}.parquet")
-
-
 @with_cli_args(["+preprocessing=embeddings"])
 @hydra.main(config_path="../configs", config_name="preprocessing", version_base=None)
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
     model = str(config.model)
     svc = str(config.svc)
-    out_dir = Path(config.output_dir) / model
-    out_dir.mkdir(parents=True, exist_ok=True)
 
-    for name, split_uri in config.dataset.mlflow_uris.tiling_filtered.items():
-        folder = Path(mlflow.artifacts.download_artifacts(split_uri))
-        slides = pd.read_parquet(folder / "slides")
-        tiles = pd.read_parquet(folder / "tiles")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for name, split_uri in config.dataset.mlflow_uris.tiling_filtered.items():
+            folder = Path(mlflow.artifacts.download_artifacts(split_uri))
+            slides = pd.read_parquet(folder / "slides")
+            tiles = pd.read_parquet(folder / "tiles")
 
-        #: slides -> (path, level, tile_extent) exactly as IBD's slide_info.
-        slide_info = slides.set_index("id")[["path", "level", "tile_extent_x", "tile_extent_y"]]
-        tiles_enriched = tiles.join(slide_info, on="slide_id")
-        id_to_stem = dict(zip(slides["id"], [Path(p).stem for p in slides["path"]]))
+            #: slides -> (path, level, tile_extent) exactly as IBD's slide_info.
+            slide_info = slides.set_index("id")[["path", "level", "tile_extent_x", "tile_extent_y"]]
+            tiles_enriched = tiles.join(slide_info, on="slide_id")
 
-        ds = crop_tiles(tiles_enriched, int(config.block_size))
-        ds = add_embedding_column(ds, model, svc, int(config.concurrency))
+            ds = crop_tiles(tiles_enriched, int(config.block_size))
+            ds = add_embedding_column(ds, model, svc, int(config.concurrency))
 
-        df = ds.to_pandas()
-        write_per_slide(df, id_to_stem, out_dir)
-        print(f"  {name}: {len(df)} tiles -> {out_dir}/", flush=True)
+            #: Same layout as the tiling / filter stages: {split}/slides/ +
+            #: {split}/tiles/, one artifact per split.
+            split_dir = Path(tmpdir) / name
+            ds.write_parquet(str(split_dir / "tiles"), min_rows_per_file=config.rows_per_file)
+            ray.data.from_pandas(slides).write_parquet(str(split_dir / "slides"))
 
-    logger.log_artifacts(config.output_dir, config.mlflow_artifact_path)
+            print(
+                f"  {name}: {len(tiles)} tiles -> {config.mlflow_artifact_path}/{name}",
+                flush=True,
+            )
+            logger.log_artifacts(str(split_dir), f"{config.mlflow_artifact_path}/{name}")
 
 
 if __name__ == "__main__":

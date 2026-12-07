@@ -1,14 +1,15 @@
 # @package _global_
 
-output_dir: ${dataset.project_path}/embeddings
 mlflow_artifact_path: embeddings
 concurrency: 512
 block_size: 128
+rows_per_file: 50_000
 
 metadata:
-  run_name: "🔢 Embeddings - ${model}"
+  run_name: "🔢 Embeddings - ${model} - ${dataset.mpp}mpp"
   description: Tile embeddings using model ${model}
   hyperparams:
     model: ${model}
     concurrency: ${concurrency}
     block_size: ${block_size}
+    rows_per_file: ${rows_per_file}
