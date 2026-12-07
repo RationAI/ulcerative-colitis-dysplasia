@@ -4,6 +4,7 @@ defaults:
 
 mlflow_uris:
   embeddings:
-    train: mlflow-artifacts:/168/<EMBEDDING_RUN_L2>/artifacts/embeddings/train
-    test_preliminary: mlflow-artifacts:/168/<EMBEDDING_RUN_L2>/artifacts/embeddings/test_preliminary
-    test_final: mlflow-artifacts:/168/<EMBEDDING_RUN_L2>/artifacts/embeddings/test_final
+    prov-gigapath:
+      train: mlflow-artifacts:/168/<EMBEDDING_RUN_GIGAPATH>/artifacts/embeddings/train
+      test_preliminary: mlflow-artifacts:/168/<EMBEDDING_RUN_GIGAPATH>/artifacts/embeddings/test_preliminary
+      test_final: mlflow-artifacts:/168/<EMBEDDING_RUN_GIGAPATH>/artifacts/embeddings/test_final
