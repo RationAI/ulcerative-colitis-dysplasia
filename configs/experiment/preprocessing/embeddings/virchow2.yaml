@@ -1,0 +1,4 @@
+# @package _global_
+
+model: virchow2
+svc: http://rayservice-model-fix-serve-svc.rationai-jobs-ns.svc.cluster.local:8000
