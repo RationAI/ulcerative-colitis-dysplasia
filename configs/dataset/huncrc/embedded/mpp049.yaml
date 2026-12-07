@@ -1,0 +1,9 @@
+defaults:
+  - /dataset/huncrc/tiled_filtered/mpp049@_here_
+  - _self_
+
+mlflow_uris:
+  embeddings:
+    train: mlflow-artifacts:/168/<EMBEDDING_RUN_L2>/artifacts/embeddings/train
+    test_preliminary: mlflow-artifacts:/168/<EMBEDDING_RUN_L2>/artifacts/embeddings/test_preliminary
+    test_final: mlflow-artifacts:/168/<EMBEDDING_RUN_L2>/artifacts/embeddings/test_final
