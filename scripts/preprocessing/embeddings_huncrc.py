@@ -1,9 +1,9 @@
 from kube_jobs import storage, submit_job
 
-#: prov-gigapath was trained at 20x only (~0.5 mpp) -- one level.
-for mpp in ("mpp049",):
+#: IBD-44: prov-gigapath at 20x only (~0.5 mpp) -- one level.
+for mpp, model in (("mpp049", "prov-gigapath"),):
     submit_job(
-        job_name=f"ulcerative-colitis-dysplasia-embeddings-huncrc-{mpp}",
+        job_name=f"ulcerative-colitis-dysplasia-embeddings-huncrc-{model}-{mpp}",
         username=...,
         public=False,
         cpu=8,
@@ -16,7 +16,7 @@ for mpp in ("mpp049",):
             (
                 "uv run python -m preprocessing.embeddings "
                 f"+dataset=huncrc/tiled_filtered/{mpp} "
-                "+experiment/preprocessing/embeddings=huncrc"
+                f"+experiment/preprocessing/embeddings={model}"
             ),
         ],
         storage=[storage.secure.DATA, storage.secure.PROJECTS],
