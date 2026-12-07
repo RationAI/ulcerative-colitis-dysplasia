@@ -14,12 +14,7 @@ from omegaconf import DictConfig
 from rationai.mlkit import autolog, with_cli_args
 from rationai.mlkit.lightning.loggers import MLFlowLogger
 
-try:
-    # module mode: uv run python -m preprocessing.create_dataset (submitter scripts)
-    from preprocessing.readers import get_reader
-except ImportError:
-    # script mode: uv run python preprocessing/create_dataset.py
-    from readers import get_reader
+from preprocessing.readers import get_reader
 
 
 @with_cli_args(["+preprocessing=create_dataset"])

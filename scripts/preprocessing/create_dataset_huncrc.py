@@ -12,7 +12,7 @@ submit_job(
         "git clone https://github.com/RationAI/ulcerative-colitis-dysplasia.git workdir",
         "cd workdir",
         "uv sync --frozen",
-        "uv run python -m preprocessing.create_dataset +dataset=huncrc/processed",
+        "uv run python -m preprocessing.create_dataset +dataset=huncrc/raw",
     ],
     storage=[storage.secure.DATA],
 )
