@@ -1,6 +1,6 @@
 # @package _global_
 
-output_dir: ${project_path}/tile_masks
+output_dir: ${dataset.project_path}/tile_masks
 max_concurrent: 5
 level: 3
 percentage_cols: ["epithelium", "blur", "artifacts", "LG Dysplasia", "HG Dysplasia"]
