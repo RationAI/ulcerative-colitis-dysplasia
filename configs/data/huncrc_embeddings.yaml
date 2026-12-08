@@ -9,7 +9,7 @@ defaults:
   - predict: val_fold # or data/predict=test_preliminary
   - _self_
 
-_target_: ml.data.tile_data_module.TileDataModule
+_target_: ml.data.DataModule
 embedding_model: ??? # set in the experiment config, e.g. prov-gigapath
 batch_size: ???
 num_workers: ???

@@ -1,4 +1,4 @@
-"""Unit tests for ml.data.tile_data_module -- synthetic split artifacts only."""
+"""Unit tests for ml.data.data_module -- synthetic split artifacts only."""
 
 from pathlib import Path
 from typing import Any, cast
@@ -18,13 +18,13 @@ from sklearn.preprocessing import StandardScaler
 from torch import Tensor, nn
 from torch.utils.data import DataLoader, RandomSampler, SequentialSampler
 
+from ml.data import DataModule
 from ml.data.datasets.embeddings import (
     SlideEmbeddings,
     SlidePredictEmbeddings,
     TileEmbeddings,
     TileEmbeddingsPredict,
 )
-from ml.data.tile_data_module import TileDataModule
 from ml.typing import Input, PredictInput
 from tests.test_embeddings import CLASSES, CONFIG
 
@@ -113,7 +113,7 @@ def _config(*overrides: str) -> DictConfig:
 
 def _data_module(
     uri: str, cache: Path, val_fold: int = 1, neg_cap: int = 3, *overrides: str
-) -> TileDataModule:
+) -> DataModule:
     config = _config(
         f"data.embedding_model={MODEL}",
         f"{URIS}.train={uri}",
@@ -126,7 +126,7 @@ def _data_module(
         f"data.train.cache_dir={cache}",
     )
     # as ml/__main__.py does
-    return instantiate(config.data, _recursive_=False)
+    return instantiate(config.data, _recursive_=False, _target_=DataModule)
 
 
 def _slides(dataset: Any) -> dict[str, SlideEmbeddings]:
@@ -255,7 +255,7 @@ def test_hf_cache_goes_to_cache_dir(tmp_path: Path, monkeypatch: Any) -> None:
 # --- scaler and class weights -----------------------------------------------------
 
 
-def _train_embeddings(data: TileDataModule) -> np.ndarray:
+def _train_embeddings(data: DataModule) -> np.ndarray:
     return np.concatenate(
         [np.asarray(d.tiles["embedding"][:]) for d in _slides(data.train).values()]
     ).astype(np.float32)
@@ -290,7 +290,7 @@ def test_scaler_does_not_see_validation(tmp_path: Path) -> None:
     assert torch.equal(base.scale, other.scale)  # type: ignore[arg-type]
 
 
-def _batch(data: TileDataModule) -> Input:
+def _batch(data: DataModule) -> Input:
     return next(iter(data.val_dataloader()))
 
 
@@ -397,7 +397,7 @@ def test_validate_without_a_scaler_fails(tmp_path: Path) -> None:
 # --- prediction -------------------------------------------------------------------
 
 
-def _predict_slides(data: TileDataModule) -> dict[str, SlidePredictEmbeddings]:
+def _predict_slides(data: DataModule) -> dict[str, SlidePredictEmbeddings]:
     return {d.slide: d for d in data.predict.datasets}
 
 
