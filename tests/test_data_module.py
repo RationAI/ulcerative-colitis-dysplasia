@@ -394,6 +394,15 @@ def test_validate_takes_the_scaler_from_the_checkpoint(tmp_path: Path) -> None:
     assert torch.allclose(validated, (raw - fitted.mean) / fitted.scale)  # type: ignore[operator]
 
 
+def test_validate_builds_the_uncapped_val_fold(tmp_path: Path) -> None:
+    data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf", 1, 3)
+    data.setup("validate")
+    val = _slides(data.val)
+    assert set(val) == {n for n, (fold, _, _) in SLIDES.items() if fold == 1}
+    for name, d in val.items():
+        assert _counts(d) == SLIDES[name][1:]
+
+
 def test_validate_without_a_scaler_fails(tmp_path: Path) -> None:
     data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
     with pytest.raises(RuntimeError, match="no scaler"):
