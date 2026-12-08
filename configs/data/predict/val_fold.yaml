@@ -1,7 +1,7 @@
 # Out-of-fold predictions: every tile of the slides of val_fold, label -1 included.
 _target_: ml.data.datasets.embeddings.TileEmbeddingsPredict
 split: train
-uri: ${dataset.mlflow_uris.train}
+uri: ${dataset.mlflow_uris.embeddings.${..embedding_model}.train}
 labels: ${labels}
 val_fold: ${..train.val_fold}
 include_excluded_slides: false # excluded slides are outside the protocol

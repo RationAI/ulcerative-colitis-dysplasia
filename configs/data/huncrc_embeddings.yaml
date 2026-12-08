@@ -1,12 +1,16 @@
 # One validation fold of the HunCRC train split (IBD-49). Train and val read the
 # same split artifact: val holds the slides of val_fold, train all other slides.
+# The dataset config (from #13) lists the artifacts of every embedding model;
+# the experiment picks one with embedding_model. test_final is listed there but
+# never read (ml/data/splits.py).
 defaults:
-  - /dataset@_global_.dataset: huncrc/embeddings/mpp049
+  - /dataset@_global_.dataset: huncrc/embedded/mpp049
   - /labels@_global_.labels: huncrc
   - predict: val_fold # or data/predict=test_preliminary
   - _self_
 
 _target_: ml.data.tile_data_module.TileDataModule
+embedding_model: ??? # set in the experiment config, e.g. prov-gigapath
 batch_size: ???
 num_workers: ???
 # A dimension whose training std is below this is not scaled: sklearn would
@@ -19,7 +23,7 @@ predict_num_workers: 0 # one predict loader per slide, so no workers to keep ali
 train:
   _target_: ml.data.datasets.embeddings.TileEmbeddings
   split: train
-  uri: ${dataset.mlflow_uris.train}
+  uri: ${dataset.mlflow_uris.embeddings.${..embedding_model}.train}
   labels: ${labels}
   val_fold: ???
   validation: false
@@ -30,7 +34,7 @@ train:
 val:
   _target_: ml.data.datasets.embeddings.TileEmbeddings
   split: train
-  uri: ${dataset.mlflow_uris.train}
+  uri: ${dataset.mlflow_uris.embeddings.${..embedding_model}.train}
   labels: ${labels}
   val_fold: ${..train.val_fold}
   validation: true

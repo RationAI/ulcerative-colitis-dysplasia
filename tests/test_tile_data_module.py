@@ -40,13 +40,9 @@ SLIDES = {
     "105": (2, 2, 4),
     "106": (2, 1, 8),
 }
-PROVENANCE = {
-    "dataset.mlflow_uris.test_preliminary": "unused",
-    "dataset.embedding_model": "synthetic",
-    "dataset.embedding_service": "none",
-    "dataset.tiling_version": "none",
-    "dataset.annotation_version": "none",
-}
+MODEL = "prov-gigapath"
+#: the split URIs of MODEL in the dataset config
+URIS = f"dataset.mlflow_uris.embeddings.{MODEL}"
 
 
 def _write_split(
@@ -118,10 +114,9 @@ def _config(*overrides: str) -> DictConfig:
 def _data_module(
     uri: str, cache: Path, val_fold: int = 1, neg_cap: int = 3, *overrides: str
 ) -> TileDataModule:
-    given = {o.split("=")[0] for o in overrides}
     config = _config(
-        f"dataset.mlflow_uris.train={uri}",
-        *(f"{k}={v}" for k, v in PROVENANCE.items() if k not in given),
+        f"data.embedding_model={MODEL}",
+        f"{URIS}.train={uri}",
         *overrides,
         "data.batch_size=4",
         "data.num_workers=0",
@@ -146,25 +141,24 @@ def _counts(d: SlideEmbeddings) -> tuple[int, int]:
 # --- configuration ----------------------------------------------------------------
 
 
-def test_provenance_fields_have_no_default() -> None:
+def test_run_inputs_have_no_default() -> None:
     config = _config()
-    dataset = OmegaConf.to_container(config.dataset)
-    assert dataset == {
-        "name": "huncrc_embeddings",
-        "mlflow_uris": {"train": "???", "test_preliminary": "???"},
-        "embedding_model": "???",
-        "embedding_service": "???",
-        "tiling_version": "???",
-        "annotation_version": "???",
-    }
+    assert OmegaConf.is_missing(config.data, "embedding_model")
     for key in ("val_fold", "cap_seed", "cache_dir"):
         assert OmegaConf.is_missing(config.data.train, key)
+
+
+def test_the_experiment_picks_the_embedding_model() -> None:
+    config = _config(f"data.embedding_model={MODEL}", "data/predict=test_preliminary")
+    uris = config.dataset.mlflow_uris.embeddings[MODEL]
+    assert config.data.train.uri == config.data.val.uri == uris.train
+    assert config.data.predict.uri == uris.test_preliminary
 
 
 @pytest.mark.parametrize(
     "missing",
     [
-        "dataset.mlflow_uris.train",
+        "data.embedding_model",
         "data.train.val_fold",
         "data.train.cap_seed",
         "data.train.cache_dir",
@@ -172,7 +166,8 @@ def test_provenance_fields_have_no_default() -> None:
 )
 def test_a_missing_input_fails(tmp_path: Path, missing: str) -> None:
     values = {
-        "dataset.mlflow_uris.train": _write_split(tmp_path / "train"),
+        "data.embedding_model": MODEL,
+        f"{URIS}.train": _write_split(tmp_path / "train"),
         "data.train.val_fold": "1",
         "data.train.cap_seed": "0",
         "data.train.cache_dir": str(tmp_path / "hf"),
@@ -188,7 +183,8 @@ def test_train_and_val_share_fold_but_only_train_is_capped() -> None:
     data: Any = OmegaConf.to_container(_config().data, resolve=False)
     train, val = data["train"], data["val"]
     assert train["split"] == val["split"] == "train"
-    assert train["uri"] == val["uri"] == "${dataset.mlflow_uris.train}"
+    uri = "${dataset.mlflow_uris.embeddings.${..embedding_model}.train}"
+    assert train["uri"] == val["uri"] == uri
     for key in ("val_fold", "cap_seed", "cache_dir"):
         assert val[key] == f"${{..train.{key}}}"
     assert (train["validation"], val["validation"]) == (False, True)
@@ -444,7 +440,7 @@ def test_predict_on_the_whole_test_preliminary(tmp_path: Path) -> None:
         1,
         3,
         "data/predict=test_preliminary",
-        f"dataset.mlflow_uris.test_preliminary={test}",
+        f"{URIS}.test_preliminary={test}",
     )
     data.setup("predict")
     slides = _predict_slides(data)
@@ -522,16 +518,18 @@ def test_predict_takes_the_scaler_from_the_checkpoint(tmp_path: Path) -> None:
 
 # --- loader safety ----------------------------------------------------------------
 
-TRAIN_URI = "mlflow-artifacts:/1/run/artifacts/embeddings/train"
-TEST_URI = "mlflow-artifacts:/1/run/artifacts/embeddings/test_preliminary"
-
 
 def test_only_permitted_split_uris_are_downloaded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # the URIs as the dataset config gives them, test_final among them
+    uris = _config().dataset.mlflow_uris.embeddings[MODEL]
+    assert "test_final" in uris
     local = {
-        TRAIN_URI: _write_split(tmp_path / "train", excluded=True),
-        TEST_URI: _write_split(tmp_path / "test", excluded=True, folds=False),
+        uris.train: _write_split(tmp_path / "train", excluded=True),
+        uris.test_preliminary: _write_split(
+            tmp_path / "test", excluded=True, folds=False
+        ),
     }
     downloaded = []
 
@@ -544,26 +542,52 @@ def test_only_permitted_split_uris_are_downloaded(
         download,
     )
     for predict in ("val_fold", "test_preliminary"):
-        data = _data_module(
-            f"'{TRAIN_URI}'",
-            tmp_path / "hf",
-            1,
-            3,
+        config = _config(
+            f"data.embedding_model={MODEL}",
             f"data/predict={predict}",
-            f"dataset.mlflow_uris.test_preliminary='{TEST_URI}'",
+            "data.batch_size=4",
+            "data.num_workers=0",
+            "data.train.val_fold=1",
+            "data.train.neg_cap=3",
+            "data.train.cap_seed=0",
+            f"data.train.cache_dir={tmp_path / 'hf'}",
         )
+        data = instantiate(config.data, _recursive_=False)
         for stage in ("fit", "validate", "predict"):
             data.setup(stage)
-    assert set(downloaded) == {TRAIN_URI, TEST_URI}
-    assert not any("test_final" in uri for uri in downloaded)
+    assert set(downloaded) == {uris.train, uris.test_preliminary}
+    assert uris.test_final not in downloaded
+
+
+def test_test_final_from_the_dataset_config_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def download(**_: Any) -> str:
+        raise AssertionError("downloaded")
+
+    monkeypatch.setattr(
+        "rationai.mlkit.data.datasets.slides_tiles_loader.download_artifacts",
+        download,
+    )
+    config = _config(
+        f"data.embedding_model={MODEL}",
+        "data/predict=test_preliminary",
+        "data.predict.split=test_final",
+        f"data.predict.uri=${{dataset.mlflow_uris.embeddings.{MODEL}.test_final}}",
+        "data.predict.cache_dir=unused",
+    )
+    assert config.data.predict.uri.endswith("/test_final")
+    with pytest.raises(InstantiationException) as error:
+        instantiate(config.data.predict)
+    assert isinstance(error.value.__cause__, PermissionError)
 
 
 def test_no_training_config_names_test_final() -> None:
+    # the dataset config of #13 lists test_final; our configs must not use it
     files = [
         *(REPO / "configs/data").rglob("*.yaml"),
-        *(REPO / "configs/dataset/huncrc/embeddings").rglob("*.yaml"),
         REPO / "configs/labels/huncrc.yaml",
     ]
-    assert len(files) >= 5
+    assert len(files) >= 4
     for f in files:  # comments may name it; to_yaml drops them
         assert "test_final" not in OmegaConf.to_yaml(OmegaConf.load(f)), f

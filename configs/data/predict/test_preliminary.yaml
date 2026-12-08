@@ -3,7 +3,7 @@
 # selected on it during training.
 _target_: ml.data.datasets.embeddings.TileEmbeddingsPredict
 split: test_preliminary
-uri: ${dataset.mlflow_uris.test_preliminary}
+uri: ${dataset.mlflow_uris.embeddings.${..embedding_model}.test_preliminary}
 labels: ${labels}
 val_fold: null
 include_excluded_slides: false # excluded slides are outside the protocol
