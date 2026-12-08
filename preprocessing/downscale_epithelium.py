@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import cast
 
 import hydra
+import mlflow.artifacts
 import pyvips
 import ray
 from omegaconf import DictConfig
@@ -33,11 +34,9 @@ def process_slide(slide_path: Path, downscale: int, output_path: Path) -> None:
 @hydra.main(config_path="../configs", config_name="preprocessing", version_base=None)
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
-    epithelium_folder = Path(config.dataset.epithelium)
-    if not epithelium_folder.is_dir():
-        raise FileNotFoundError(
-            f"Epithelium folder does not exist or is not a directory: {epithelium_folder}"
-        )
+    epithelium_folder = Path(
+        mlflow.artifacts.download_artifacts(config.dataset.mlflow_uris.epithelium)
+    )
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir_path = Path(tmpdir)
