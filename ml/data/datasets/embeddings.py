@@ -42,8 +42,22 @@ def label_tile_table(
     )
 
 
+def by_position(tiles: Dataset) -> Dataset:
+    """The tiles of one slide in ``(x, y)`` order.
+
+    Row order is a property of storage, not of the data: preprocessing may
+    shard a slide's tiles over several files, and the per-slide index of mlkit
+    does not keep the order either. Everything that depends on the order of a
+    slide's tiles (the seeded cap, the iteration, the prediction output) reads
+    them in this order. The order is an indices mapping kept in memory, so
+    nothing is written to the HF cache (``Dataset.sort`` would write it there).
+    """
+    order = np.lexsort((tiles["y"][:], tiles["x"][:]))  # by x, then y
+    return tiles.select(order, keep_in_memory=True)
+
+
 class SlideEmbeddings(TorchDataset[Sample]):
-    """The labelled tiles of one slide, read lazily from the tile table."""
+    """The labelled tiles of one slide in ``(x, y)`` order, read lazily."""
 
     def __init__(self, slide: str, tiles: Dataset) -> None:
         self.slide = slide
@@ -68,8 +82,8 @@ def cap_negatives(
 
     Called once per validation fold, before the first epoch, so every epoch
     sees the same tiles. Slides are taken in name order and a slide's negatives
-    in table order, both of which decide the draw from
-    ``default_rng([cap_seed, val_fold])``.
+    in the order of its dataset (``(x, y)``, see ``by_position``), both of
+    which decide the draw from ``default_rng([cap_seed, val_fold])``.
     """
     rng = np.random.default_rng([cap_seed, val_fold])
     capped = []
@@ -185,7 +199,8 @@ class TileEmbeddings(MetaTiledSlides[Sample]):
         # table (mlkit before db38501 ignored a filtered table's indices mapping)
         slides = [
             SlideEmbeddings(
-                Path(path).stem, labelled_tiles(self.filter_tiles_by_slide(slide_id))
+                Path(path).stem,
+                labelled_tiles(by_position(self.filter_tiles_by_slide(slide_id))),
             )
             for slide_id, path, fold in zip(
                 self.slides["id"], self.slides["path"], self.slides["fold"], strict=True
@@ -198,7 +213,7 @@ class TileEmbeddings(MetaTiledSlides[Sample]):
 
 
 class SlidePredictEmbeddings(TorchDataset[PredictSample]):
-    """Every tile of one slide, unlabelled."""
+    """Every tile of one slide in ``(x, y)`` order, unlabelled."""
 
     def __init__(self, slide: str, tiles: Dataset) -> None:
         self.slide = slide
@@ -248,5 +263,5 @@ class TileEmbeddingsPredict(MetaTiledSlides[PredictSample]):
         ):
             if fold == self.val_fold:
                 yield SlidePredictEmbeddings(
-                    Path(path).stem, self.filter_tiles_by_slide(slide_id)
+                    Path(path).stem, by_position(self.filter_tiles_by_slide(slide_id))
                 )

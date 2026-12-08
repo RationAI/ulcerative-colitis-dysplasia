@@ -16,6 +16,7 @@ from torch.utils.data import ConcatDataset, DataLoader
 from ml.data.datasets.embeddings import (
     SlideEmbeddings,
     TileEmbeddings,
+    TileEmbeddingsPredict,
     cap_negatives,
     class_weights,
     fit_scaler,
@@ -99,9 +100,16 @@ def test_old_coverage_column_names_fail() -> None:
 
 
 def _write_split(
-    root: Path, cases: list[tuple[dict[str, Any], int | None]], dim: int = 3
+    root: Path,
+    cases: list[tuple[dict[str, Any], int | None]],
+    dim: int = 3,
+    shard: int | None = None,
 ) -> str:
-    """Write a split artifact as preprocessing does: row shards, not per slide."""
+    """Write a split artifact as preprocessing does: row shards, not per slide.
+
+    Rows go out in the order of ``cases``: the first 3, then the rest, or
+    ``shard`` rows per file.
+    """
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -115,8 +123,10 @@ def _write_split(
     (root / "tiles").mkdir()
     pq.write_table(pa.Table.from_pydict(SLIDES.to_dict()), root / "slides/0.parquet")
     table = pa.Table.from_pylist(rows)  # embedding is list<double>
-    pq.write_table(table.slice(0, 3), root / "tiles/0.parquet")
-    pq.write_table(table.slice(3), root / "tiles/1.parquet")
+    starts = [0, 3] if shard is None else range(0, len(rows), shard)
+    ends = [*starts[1:], len(rows)]
+    for i, (start, end) in enumerate(zip(starts, ends, strict=True)):
+        pq.write_table(table.slice(start, end - start), root / f"tiles/{i}.parquet")
     return str(root)
 
 
@@ -226,6 +236,36 @@ def test_label_config_is_a_parameter(tmp_path: Path) -> None:
     assert labels["default"]["001"] == [1, 1]
     assert labels["restricted"]["001"] == [1, 1, 0]  # normal tile on the adenoma
     assert labels["default"]["002"] == labels["restricted"]["002"]
+
+
+#: a negative slide s2 on a 4 x 3 grid and positives on s1
+GRID: list[tuple[dict[str, Any], int | None]] = [
+    (_tile("s2", x) | {"y": y}, 0) for x in range(4) for y in range(3)
+] + [(_tile("s1", x, lowgrade_dysplasia=1.0) | {"y": 1}, 1) for x in (2, 0, 1)]
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_tile_order_does_not_depend_on_the_row_order(tmp_path: Path) -> None:
+    def order(cases: list[tuple[dict[str, Any], int | None]], name: str) -> Any:
+        uri = _write_split(tmp_path / name, cases, shard=2)
+        cache_dir = str(tmp_path / name / "hf")
+        capped = TileEmbeddings(
+            "train", uri, CONFIG, 1, False, neg_cap=5, cap_seed=0, cache_dir=cache_dir
+        )
+        predict = TileEmbeddingsPredict("train", uri, None, cache_dir)
+        return [
+            [(d.slide, x, y) for x, y in zip(d.tiles["x"], d.tiles["y"], strict=True)]
+            for ds in (capped, predict)
+            for d in ds.datasets
+        ]
+
+    rng = np.random.default_rng(0)
+    shuffled = [GRID[i] for i in rng.permutation(len(GRID))]
+    expected = order(GRID, "stored")
+    assert order(shuffled, "shuffled") == expected
+    assert order(GRID[::-1], "reversed") == expected
+    for tiles in expected:
+        assert tiles == sorted(tiles, key=lambda t: (t[1], t[2]))
 
 
 def test_test_final_is_refused_before_download(monkeypatch: pytest.MonkeyPatch) -> None:
