@@ -7,7 +7,8 @@ see the shared dataset.csv contract (case_id + slide_path, plus cohort
 specific columns), never the reader itself.
 """
 
-from . import huncrc, ikem
+from preprocessing.readers import huncrc, ikem
+
 
 #: config.dataset.cohort -> reader module
 READERS = {

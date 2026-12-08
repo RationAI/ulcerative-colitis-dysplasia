@@ -11,7 +11,7 @@ from pathlib import Path
 import pandas as pd
 from omegaconf import DictConfig
 
-from .common import get_df
+from preprocessing.readers.common import get_df
 
 
 def extract_case_id(stem: str) -> str:
@@ -38,16 +38,24 @@ def create_dataset(config: DictConfig) -> tuple[pd.DataFrame, list[str]]:
     pattern = re.compile(config.dataset.regex_pattern)
 
     slides_df = get_df(
-        Path(config.dataset.data_path), pattern, key="slide", ext="*.czi",
+        Path(config.dataset.data_path),
+        pattern,
+        key="slide",
+        ext="*.czi",
         extract_case_id=extract_case_id,
     )
     annot_df = get_df(
-        Path(config.dataset.annot_path), pattern, key="annot", ext="*.json",
+        Path(config.dataset.annot_path),
+        pattern,
+        key="annot",
+        ext="*.json",
         extract_case_id=extract_case_id,
     )
 
     clear_cases = load_selected_cases(config.dataset.selected_clear_cases, "clear")
-    unclear_cases = load_selected_cases(config.dataset.selected_unclear_cases, "unclear")
+    unclear_cases = load_selected_cases(
+        config.dataset.selected_unclear_cases, "unclear"
+    )
     selected_cases = pd.concat([clear_cases, unclear_cases], ignore_index=True)
 
     dataset_df = slides_df.join(annot_df, how="outer", rsuffix="_drop")
