@@ -155,6 +155,12 @@ def test_the_experiment_picks_the_embedding_model() -> None:
     assert config.data.predict.uri == uris.test_preliminary
 
 
+def test_the_data_module_holds_only_datasets(tmp_path: Path) -> None:
+    data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
+    assert data.embedding_model == MODEL
+    assert set(data.datasets) == {"train", "val", "predict"}
+
+
 @pytest.mark.parametrize(
     "missing",
     [

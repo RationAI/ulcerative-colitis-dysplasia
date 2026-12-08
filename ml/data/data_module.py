@@ -24,6 +24,7 @@ class DataModule(LightningDataModule):
     applied, and its absence detected, in ``on_after_batch_transfer``.
     ``predict`` gives one loader per slide with ``predict_num_workers``
     workers. There is no test stage: the evaluation runs on the predictions.
+    ``embedding_model`` only selects the split URIs in the config.
     """
 
     def __init__(
@@ -31,6 +32,7 @@ class DataModule(LightningDataModule):
         batch_size: int,
         num_workers: int = 0,
         *,
+        embedding_model: str,
         min_std: float,
         predict_num_workers: int,
         **datasets: DictConfig,
@@ -38,6 +40,7 @@ class DataModule(LightningDataModule):
         super().__init__()
         self.batch_size = batch_size
         self.num_workers = num_workers
+        self.embedding_model = embedding_model
         self.min_std = min_std
         self.predict_num_workers = predict_num_workers
         self.datasets = datasets
