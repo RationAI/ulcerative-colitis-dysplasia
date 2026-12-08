@@ -401,34 +401,19 @@ def _predict_slides(data: DataModule) -> dict[str, SlidePredictEmbeddings]:
     return {d.slide: d for d in data.predict.datasets}
 
 
-def _labels_and_reasons(d: SlidePredictEmbeddings) -> list[tuple[int, str]]:
-    return [(m["label"], m["reason"]) for _, m in (d[i] for i in range(len(d)))]
-
-
 def test_predict_on_the_val_fold_keeps_every_tile(tmp_path: Path) -> None:
     uri = _write_split(tmp_path / "train", excluded=True)
     data = _data_module(uri, tmp_path / "hf", 1, 3)
     data.setup("predict")
     slides = _predict_slides(data)
-    assert set(slides) == {"103", "104"}  # fold 1 without the excluded 043, 107
-    for name, d in slides.items():
-        _, n_pos, n_neg = SLIDES[name]
-        expected = [(1, "")] * n_pos + [(0, "")] * n_neg  # not capped (cap 3)
-        if name == "103":
-            expected.append((-1, "excluded_class"))
-        assert _labels_and_reasons(d) == expected
-
-
-def test_excluded_slides_only_with_the_switch(tmp_path: Path) -> None:
-    uri = _write_split(tmp_path / "train", excluded=True)
-    data = _data_module(
-        uri, tmp_path / "hf", 1, 3, "data.predict.include_excluded_slides=true"
-    )
-    data.setup("predict")
-    slides = _predict_slides(data)
-    assert set(slides) == {"103", "104", "043", "107"}
-    for name in ("043", "107"):
-        assert _labels_and_reasons(slides[name]) == [(-1, "excluded_slide")] * 2
+    # fold 1 with the excluded 043 and 107: the evaluation drops them
+    sizes = {name: len(d) for name, d in slides.items()}
+    assert sizes == {"103": 10, "104": 5, "043": 2, "107": 2}  # 103: + carcinoma
+    for d in slides.values():
+        assert "label" not in d.tiles.column_names
+    embedding, metadata = slides["103"][9]  # the carcinoma tile
+    assert metadata == {"slide": "103", "x": 9, "y": 2}
+    assert embedding.shape == (DIM,)
 
 
 def test_predict_on_the_whole_test_preliminary(tmp_path: Path) -> None:
@@ -444,8 +429,8 @@ def test_predict_on_the_whole_test_preliminary(tmp_path: Path) -> None:
     )
     data.setup("predict")
     slides = _predict_slides(data)
-    assert set(slides) == set(SLIDES)  # every fold, no 043/107
-    assert (-1, "excluded_class") in _labels_and_reasons(slides["103"])  # test's tile
+    assert set(slides) == {*SLIDES, "043", "107"}  # every fold, every slide
+    assert len(slides["103"]) == 10  # with the carcinoma tile
     assert isinstance(data.predict, TileEmbeddingsPredict)
 
 
@@ -454,7 +439,7 @@ def test_predict_configs_follow_the_protocol() -> None:
         data: Any = OmegaConf.to_container(
             _config(f"data/predict={name}").data, resolve=False
         )
-        assert data["predict"]["include_excluded_slides"] is False
+        assert "labels" not in data["predict"]  # predictions need no label config
         assert data["val"]["split"] == "train"  # test_preliminary is never val
     assert _config().data.predict_num_workers == 0
 
@@ -471,9 +456,7 @@ def test_test_final_is_never_predicted(monkeypatch: pytest.MonkeyPatch) -> None:
         TileEmbeddingsPredict(
             "test_final",
             "mlflow-artifacts:/x/test_final",
-            CONFIG,
             val_fold=None,
-            include_excluded_slides=True,
             cache_dir="unused",
         )
 
@@ -485,7 +468,7 @@ def test_one_predict_loader_per_slide(tmp_path: Path) -> None:
     data.setup("predict")
     loaders = data.predict_dataloader()
     sizes = [len(cast("SlidePredictEmbeddings", dl.dataset)) for dl in loaders]
-    assert sizes == [10, 5]  # 103 (+1 carcinoma), 104
+    assert sizes == [10, 5, 2, 2]  # 103 (+1 carcinoma), 104, 043, 107
     for dl in loaders:
         assert dl.num_workers == 2 and not dl.persistent_workers
         assert isinstance(dl.sampler, SequentialSampler)
@@ -495,7 +478,7 @@ def test_one_predict_loader_per_slide(tmp_path: Path) -> None:
     out, out_metadata = data.on_after_batch_transfer(batch, 0)
     assert torch.allclose(out, (embedding - data.mean) / data.scale)  # type: ignore[operator]
     assert out_metadata is metadata
-    assert set(metadata) == {"slide", "x", "y", "label", "reason"}
+    assert set(metadata) == {"slide", "x", "y"}
 
 
 def test_predict_takes_the_scaler_from_the_checkpoint(tmp_path: Path) -> None:
@@ -510,7 +493,7 @@ def test_predict_takes_the_scaler_from_the_checkpoint(tmp_path: Path) -> None:
     out = _trainer(tmp_path).predict(
         probe, datamodule=restored, ckpt_path=tmp_path / "last.ckpt"
     )
-    assert out is not None and len(out) == 2  # one list of outputs per slide
+    assert out is not None and len(out) == 4  # one list of outputs per slide
     raw = torch.cat([b[0] for dl in restored.predict_dataloader() for b in dl])
     expected = (raw - fitted.mean) / fitted.scale  # type: ignore[operator]
     assert torch.allclose(torch.cat(probe.predicted), expected)

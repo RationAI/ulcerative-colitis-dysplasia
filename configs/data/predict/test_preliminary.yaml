@@ -1,10 +1,8 @@
-# Predictions on the whole test_preliminary split, label -1 included. Prediction
+# Predictions on every tile of test_preliminary, unlabelled. Prediction
 # only: test_preliminary is never a labelled validation set, so no model is
 # selected on it during training.
 _target_: ml.data.datasets.embeddings.TileEmbeddingsPredict
 split: test_preliminary
 uri: ${dataset.mlflow_uris.embeddings.${..embedding_model}.test_preliminary}
-labels: ${labels}
 val_fold: null
-include_excluded_slides: false # excluded slides are outside the protocol
 cache_dir: ${..train.cache_dir}
