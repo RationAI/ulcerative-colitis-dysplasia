@@ -49,6 +49,7 @@ import sys
 import tempfile
 from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
 import mlflow
 import pandas as pd
@@ -145,8 +146,8 @@ def square(x: int, y: int, side: int) -> list[list[float]]:
 
 def build_annotations(
     df: pd.DataFrame, pitch: int, names: dict[str, str]
-) -> tuple[dict, dict[str, int]]:
-    items: list[dict] = []
+) -> tuple[dict[str, Any], dict[str, int]]:
+    items: list[dict[str, Any]] = []
     counts: dict[str, int] = {}
     for column in class_columns(df):
         name = names.get(column, column)
@@ -235,7 +236,7 @@ def main() -> int:
     written = skipped = 0
     total_items = 0
     per_class: dict[str, int] = {}
-    slides_summary: list[dict] = []
+    slides_summary: list[dict[str, Any]] = []
     for slide_id, labels_path in sorted(files.items()):
         dest = out_dir / f"{slide_id}.json"
         if dest.exists() and not args.overwrite:

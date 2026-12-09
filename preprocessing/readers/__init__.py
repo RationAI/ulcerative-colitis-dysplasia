@@ -7,6 +7,8 @@ see the shared dataset.csv contract (case_id + slide_path, plus cohort
 specific columns), never the reader itself.
 """
 
+import types
+
 from preprocessing.readers import huncrc, ikem
 
 
@@ -17,7 +19,7 @@ READERS = {
 }
 
 
-def get_reader(cohort: str):
+def get_reader(cohort: str) -> types.ModuleType:
     try:
         return READERS[cohort]
     except KeyError:
