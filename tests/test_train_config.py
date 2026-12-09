@@ -210,7 +210,7 @@ def test_python_m_ml_trains_and_logs_a_checkpoint(tmp_path: Path) -> None:
 
 
 def test_main_applies_the_mlflow_compat_patch_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     # the call site only; the shim itself needs a 2.x server to show anything
     calls: list[None] = []
@@ -222,3 +222,27 @@ def test_main_applies_the_mlflow_compat_patch_once(
     monkeypatch.setattr(sys, "argv", ["ml", *_smoke_overrides(tmp_path, max_epochs=1)])
     runpy.run_module("ml", run_name="__main__")  # as python -m ml
     assert len(calls) == 1
+    assert "env/torch" in capfd.readouterr().out  # printed for the job log
+
+
+def test_predict_without_a_checkpoint_stops_before_loading_data(
+    tmp_path: Path,
+) -> None:
+    overrides = _smoke_overrides(tmp_path, max_epochs=1)
+    overrides[0] = "+experiment=ml/predict/linear"  # and no checkpoint=
+    result = subprocess.run(
+        [sys.executable, "-m", "ml", *overrides],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": os.environ.get("HOME", str(tmp_path)),
+            "PYTHONPATH": str(REPO),
+            "MLFLOW_TRACKING_URI": f"sqlite:///{tmp_path / 'mlflow.db'}",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "predict needs a trained model: set checkpoint=" in result.stderr
+    assert not (tmp_path / "hf").exists()  # the dataset cache was never built

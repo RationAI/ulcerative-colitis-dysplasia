@@ -18,6 +18,10 @@ OmegaConf.register_new_resolver(
 @hydra.main(config_path="../configs", config_name="ml", version_base=None)
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
+    # checkpoint: ??? in ml/predict.yaml cannot override ml.yaml's null, so a
+    # predict run without one would load minutes of data before failing
+    if config.mode == "predict" and config.checkpoint is None:
+        raise ValueError("predict needs a trained model: set checkpoint=<path or URI>")
     apply_mlflow_compat_patch()
     run_environment = environment()
     print(run_environment)  # in the job log before training
