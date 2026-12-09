@@ -7,6 +7,7 @@ from rationai.mlkit import Trainer, autolog
 from rationai.mlkit.lightning.loggers import MLFlowLogger
 
 from ml._mlflow_compat import apply_mlflow_compat_patch
+from ml.environment import environment
 
 
 OmegaConf.register_new_resolver(
@@ -18,6 +19,9 @@ OmegaConf.register_new_resolver(
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
     apply_mlflow_compat_patch()
+    run_environment = environment()
+    print(run_environment)  # in the job log before training
+    logger.log_hyperparams(run_environment)
     seed_everything(config.seed, workers=True)
 
     data = hydra.utils.instantiate(

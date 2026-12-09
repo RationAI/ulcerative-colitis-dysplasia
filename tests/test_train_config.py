@@ -197,6 +197,7 @@ def test_python_m_ml_trains_and_logs_a_checkpoint(tmp_path: Path) -> None:
     assert run.info.status == "FINISHED"
     assert run.info.run_name == "HunCRC linear fold 1"
     assert run.data.params["seed"] == run.data.params["val_fold"] == "1"
+    assert run.data.params["env/torch"] == torch.__version__  # logged by main
     history = client.get_metric_history(run.info.run_id, "validation/AUPRC")
     assert len(history) == 2  # one value per epoch
     (best,) = client.list_artifacts(run.info.run_id, "checkpoints")
