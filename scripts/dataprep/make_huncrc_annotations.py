@@ -23,9 +23,11 @@ submit_job(
     script=[
         "git clone https://github.com/RationAI/ulcerative-colitis-dysplasia.git workdir",
         "cd workdir",
-        f"set +x; export MLFLOW_TRACKING_URI='{MLFLOW_URI}'; "
-        f"export MLFLOW_TRACKING_USERNAME='{MLFLOW_USER}'; "
-        f"export MLFLOW_TRACKING_PASSWORD='{MLFLOW_TOKEN}'; set -x",
+        (
+            f"set +x; export MLFLOW_TRACKING_URI='{MLFLOW_URI}'; "
+            f"export MLFLOW_TRACKING_USERNAME='{MLFLOW_USER}'; "
+            f"export MLFLOW_TRACKING_PASSWORD='{MLFLOW_TOKEN}'; set -x"
+        ),
         "uv sync --frozen",
         "uv run python dataprep/make_huncrc_annotations.py",
     ],
