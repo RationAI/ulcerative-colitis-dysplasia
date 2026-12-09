@@ -11,6 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
+from hydra import compose, initialize_config_dir
 from lightning import LightningModule, Trainer
 from mlflow import MlflowClient
 from rationai.mlkit.lightning.loggers import MLFlowLogger
@@ -22,6 +23,31 @@ from tests.test_data_module import DIM, MODEL, _data_module, _write_split
 
 
 REPO = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize(
+    ("experiment", "hidden_dims"), [("linear", []), ("mlp", [512, 256])]
+)
+def test_predict_experiments_load_their_own_head(
+    experiment: str, hidden_dims: list[int]
+) -> None:
+    with initialize_config_dir(config_dir=str(REPO / "configs"), version_base=None):
+        config = compose(
+            "ml",
+            overrides=[
+                f"+experiment=ml/predict/{experiment}",
+                "data.train.val_fold=1",
+                "data.train.cache_dir=/unused",
+                "data.num_workers=0",
+            ],
+        )
+    assert config.mode == "predict"
+    assert set(config.trainer.callbacks) == {"checkpoint", "predictions"}
+    assert config.trainer.callbacks.predictions._target_ == (
+        "ml.callbacks.TilePredictions"
+    )
+    assert list(config.model.decode_head.hidden_dims) == hidden_dims
+    assert config.metadata.hyperparams.head == experiment
 
 
 class FirstFeature(LightningModule):
