@@ -126,7 +126,9 @@ def _data_module(
         f"data.train.cache_dir={cache}",
     )
     # as ml/__main__.py does
-    return instantiate(config.data, _recursive_=False, _target_=DataModule)
+    data = instantiate(config.data, _recursive_=False)
+    assert isinstance(data, DataModule)
+    return data
 
 
 def _slides(dataset: Any) -> dict[str, SlideEmbeddings]:
@@ -446,8 +448,10 @@ def test_no_training_config_names_test_final() -> None:
     # the dataset config of #13 lists test_final; our configs must not use it
     files = [
         *(REPO / "configs/data").rglob("*.yaml"),
+        *(REPO / "configs/ml").rglob("*.yaml"),
+        *(REPO / "configs/experiment/ml").rglob("*.yaml"),
         REPO / "configs/labels/huncrc.yaml",
     ]
-    assert len(files) >= 4
+    assert len(files) >= 9
     for f in files:  # comments may name it; to_yaml drops them
         assert "test_final" not in OmegaConf.to_yaml(OmegaConf.load(f)), f
