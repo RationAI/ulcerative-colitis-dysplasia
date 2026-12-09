@@ -6,7 +6,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import mlflow
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -67,7 +66,11 @@ def test_one_file_per_predicted_slide(
     _add_empty_slide(uri)
     data = _data_module(uri, tmp_path / "hf", 1, 3)
     tracking = f"sqlite:///{tmp_path / 'mlflow.db'}"  # local, never the server
-    logger = MLFlowLogger(experiment_name="test", tracking_uri=tracking)
+    logger = MLFlowLogger(
+        experiment_name="test",
+        tracking_uri=tracking,
+        artifact_location=str(tmp_path / "artifacts"),  # not ./mlruns
+    )
     trainer = Trainer(
         accelerator="cpu",
         logger=logger,
@@ -75,11 +78,8 @@ def test_one_file_per_predicted_slide(
         enable_progress_bar=False,
         enable_model_summary=False,
     )
-    try:
-        with caplog.at_level(logging.WARNING, logger="ml.callbacks.tile_predictions"):
-            trainer.predict(FirstFeature(), datamodule=data)
-    finally:
-        mlflow.end_run()  # the mlkit logger starts the run in this process
+    with caplog.at_level(logging.WARNING, logger="ml.callbacks.tile_predictions"):
+        trainer.predict(FirstFeature(), datamodule=data)
 
     # the loaders are fold 1 only (103, 199, 104), the slide table is the whole
     # split: predict.slides[dataloader_idx] would name 101, 102, 103
