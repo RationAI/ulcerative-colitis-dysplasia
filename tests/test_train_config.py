@@ -1,6 +1,7 @@
 """The training entry point and its configs -- synthetic data, local MLflow only."""
 
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from ml import _mlflow_compat
 from ml.model import TileClassifier
 from tests.test_data_module import DIM, MODEL, _write_split
 
@@ -145,16 +147,9 @@ def test_the_checkpoint_keeps_the_first_best_epoch(
 # --- end to end ---------------------------------------------------------------------
 
 
-def test_python_m_ml_trains_and_logs_a_checkpoint(tmp_path: Path) -> None:
+def _smoke_overrides(tmp_path: Path, max_epochs: int) -> list[str]:
     split = _write_split(tmp_path / "split")
-    tracking = f"sqlite:///{tmp_path / 'mlflow.db'}"  # local, never the server
-    env = {
-        "PATH": os.environ["PATH"],
-        "HOME": os.environ.get("HOME", str(tmp_path)),
-        "PYTHONPATH": str(REPO),
-        "MLFLOW_TRACKING_URI": tracking,
-    }
-    overrides = [
+    return [
         "+experiment=ml/train/linear",
         "data.train.val_fold=1",
         f"data.train.cache_dir={tmp_path / 'hf'}",
@@ -163,12 +158,22 @@ def test_python_m_ml_trains_and_logs_a_checkpoint(tmp_path: Path) -> None:
         f"model.in_features={DIM}",
         "data.batch_size=4",
         "data.train.neg_cap=3",
-        "trainer.max_epochs=2",
+        f"trainer.max_epochs={max_epochs}",
         "+trainer.accelerator=cpu",
         "metadata.experiment_name=test",
     ]
+
+
+def test_python_m_ml_trains_and_logs_a_checkpoint(tmp_path: Path) -> None:
+    tracking = f"sqlite:///{tmp_path / 'mlflow.db'}"  # local, never the server
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "PYTHONPATH": str(REPO),
+        "MLFLOW_TRACKING_URI": tracking,
+    }
     result = subprocess.run(
-        [sys.executable, "-m", "ml", *overrides],
+        [sys.executable, "-m", "ml", *_smoke_overrides(tmp_path, max_epochs=2)],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -192,3 +197,18 @@ def test_python_m_ml_trains_and_logs_a_checkpoint(tmp_path: Path) -> None:
     ]
     configs = {a.path for a in client.list_artifacts(run.info.run_id, "configs")}
     assert "configs/config-resolved.yaml" in configs
+
+
+def test_main_applies_the_mlflow_compat_patch_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the call site only; the shim itself needs a 2.x server to show anything
+    calls: list[None] = []
+    monkeypatch.setattr(
+        _mlflow_compat, "apply_mlflow_compat_patch", lambda: calls.append(None)
+    )
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path / 'mlflow.db'}")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["ml", *_smoke_overrides(tmp_path, max_epochs=1)])
+    runpy.run_module("ml", run_name="__main__")  # as python -m ml
+    assert len(calls) == 1
