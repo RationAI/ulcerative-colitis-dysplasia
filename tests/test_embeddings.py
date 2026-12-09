@@ -1,0 +1,437 @@
+"""Unit tests for ml.data.datasets.embeddings -- synthetic datasets only."""
+
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+from datasets import Dataset
+from hydra.utils import instantiate
+from omegaconf import OmegaConf
+from sklearn.preprocessing import StandardScaler
+from torch.utils.data import ConcatDataset, DataLoader
+
+from ml.data.datasets.embeddings import (
+    SlideEmbeddings,
+    TileEmbeddings,
+    TileEmbeddingsPredict,
+    cap_negatives,
+    class_weights,
+    fit_scaler,
+    label_tile_table,
+)
+from ml.data.datasets.labels import LabelConfig, assign_labels, labelled_tiles
+
+
+REPO = Path(__file__).resolve().parents[1]
+CONFIG: LabelConfig = instantiate(OmegaConf.load(REPO / "configs/labels/huncrc.yaml"))
+#: the coverage columns the HunCRC label rules read
+CLASSES = (*CONFIG.positive.classes, *CONFIG.negative.classes, *CONFIG.exclude.classes)
+
+SLIDES = Dataset.from_dict(
+    {
+        "id": ["s1", "s2", "s3", "s4", "s5"],
+        "path": [f"/d/{n}.mrxs" for n in ("001", "002", "043", "004", "005")],
+        "category": ["adenoma", "negative", "negative", "adenoma", "negative"],
+        "polyp_type": [
+            "tubular_adenoma",
+            "Not_applicable",
+            "Not_applicable",
+            "sessile_serrated",
+            "Not_applicable",
+        ],
+        # the tests read the training side of val_fold 1, i.e. slides 001-004
+        "fold": [0, 0, 0, 0, 1],
+    }
+)
+
+
+def _tile(slide_id: str, x: int, **coverage: float) -> dict[str, Any]:
+    tile: dict[str, Any] = {"slide_id": slide_id, "x": x, "y": 0}
+    tile |= dict.fromkeys(CLASSES, 0.0) | coverage
+    tile["annotation"] = sum(coverage.values())
+    tile["dist_to_lesion_um"] = 1000.0
+    return tile
+
+
+#: (tile, expected label or None when excluded)
+CASES: list[tuple[dict[str, Any], int | None]] = [
+    (_tile("s1", 0, lowgrade_dysplasia=0.5), 1),
+    (_tile("s1", 1, highgrade_dysplasia=1.0), 1),
+    (_tile("s1", 2, adenocarcinoma=0.2), None),  # never-negative class
+    (_tile("s1", 3, normal=1.0), None),  # normal on an adenoma slide
+    (_tile("s2", 0), 0),  # unannotated tile on a negative slide
+    (_tile("s2", 1, normal=1.0), 0),
+    (_tile("s2", 2, lowgrade_dysplasia=1.0), 1),  # mixed labels on one slide
+    (_tile("s3", 0), None),  # excluded slide 043
+    (_tile("s4", 0, lowgrade_dysplasia=1.0), None),  # serrated polyp
+]
+
+
+def _tiles(cases: list[tuple[dict[str, Any], int | None]] = CASES) -> Dataset:
+    return Dataset.from_list([tile for tile, _ in cases])
+
+
+@pytest.mark.parametrize("split", ["train", "test_preliminary"])
+def test_labels_follow_pr1_rules(split: str) -> None:
+    out = labelled_tiles(label_tile_table(split, _tiles(), SLIDES, CONFIG))
+    expected = [(t["slide_id"], t["x"], lab) for t, lab in CASES if lab is not None]
+    assert list(zip(out["slide_id"], out["x"], out["label"], strict=True)) == expected
+
+
+def test_test_final_fails_before_reading_tiles() -> None:
+    unreadable: Any = object()  # any read of it would fail differently
+    with pytest.raises(PermissionError):
+        label_tile_table("test_final", unreadable, unreadable, CONFIG)
+
+
+def test_old_coverage_column_names_fail() -> None:
+    # tiling on diploma-thesis still writes "LG Dysplasia" / "HG Dysplasia"
+    tiles = _tiles().rename_columns(
+        {"lowgrade_dysplasia": "LG Dysplasia", "highgrade_dysplasia": "HG Dysplasia"}
+    )
+    with pytest.raises(KeyError):
+        label_tile_table("train", tiles, SLIDES, CONFIG)
+
+
+# --- per-slide datasets ---------------------------------------------------------
+
+
+def _write_split(
+    root: Path,
+    cases: list[tuple[dict[str, Any], int | None]],
+    dim: int = 3,
+    shard: int | None = None,
+) -> str:
+    """Write a split artifact as preprocessing does: row shards, not per slide.
+
+    Rows go out in the order of ``cases``: the first 3, then the rest, or
+    ``shard`` rows per file.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    rows = []
+    for tile, _ in cases:
+        # the embedding encodes its own key, so metadata can be checked against it
+        slide = int(tile["slide_id"][1:])
+        key = [float(slide), tile["x"] + 0.5, 1 / 3]
+        rows.append(tile | {"embedding": key + [0.0] * (dim - len(key))})
+    (root / "slides").mkdir(parents=True)
+    (root / "tiles").mkdir()
+    pq.write_table(pa.Table.from_pydict(SLIDES.to_dict()), root / "slides/0.parquet")
+    table = pa.Table.from_pylist(rows)  # embedding is list<double>
+    starts = [0, 3] if shard is None else range(0, len(rows), shard)
+    ends = [*starts[1:], len(rows)]
+    for i, (start, end) in enumerate(zip(starts, ends, strict=True)):
+        pq.write_table(table.slice(start, end - start), root / f"tiles/{i}.parquet")
+    return str(root)
+
+
+def _train_side(uri: str, labels: LabelConfig = CONFIG) -> TileEmbeddings:
+    """Slides 001-004 uncapped: the training side of val_fold 1."""
+    return TileEmbeddings(
+        "train",
+        uri,
+        labels,
+        val_fold=1,
+        validation=False,
+        neg_cap=None,
+        cap_seed=0,
+        cache_dir=str(Path(uri).parent / "hf"),
+    )
+
+
+@pytest.fixture
+def hf_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import datasets.config
+
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "hf")
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_excluded_tile_never_reaches_a_batch(tmp_path: Path) -> None:
+    ds = _train_side(_write_split(tmp_path / "t", CASES * 50))
+    loader: DataLoader[Any] = DataLoader(ds, batch_size=7)
+    labels = [int(v) for _, label, _ in loader for v in label]
+    assert set(labels) == {0, 1}
+    assert len(labels) == 50 * sum(lab is not None for _, lab in CASES)
+
+
+def test_labelling_never_reads_embeddings(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ml.data.datasets.embeddings as module
+
+    seen: list[str] = []
+
+    def spy(tiles: Dataset, *args: Any) -> Dataset:
+        seen.extend(tiles.column_names)
+        return assign_labels(tiles, *args)
+
+    monkeypatch.setattr(module, "assign_labels", spy)
+    tiles = _tiles().add_column("embedding", [[float(i)] for i in range(len(CASES))])
+    out = label_tile_table("train", tiles, SLIDES, CONFIG)
+    assert seen and "embedding" not in seen
+    assert out.column_names == [*tiles.column_names, "label", "reason"]
+    assert out["embedding"][:] == tiles["embedding"][:]
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_one_dataset_per_slide(tmp_path: Path) -> None:
+    ds = _train_side(_write_split(tmp_path / "train", CASES))
+    slides = [d for d in ds.datasets if isinstance(d, SlideEmbeddings)]
+    sizes = {d.slide: len(d) for d in slides}
+    assert len(slides) == len(ds.datasets)
+    assert sizes == {"001": 2, "002": 3, "043": 0, "004": 0}
+    assert len(ds) == 5
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_samples_keep_their_metadata_label_and_float32(tmp_path: Path) -> None:
+    ds = _train_side(_write_split(tmp_path / "train", CASES))
+    expected = {
+        (t["slide_id"].replace("s", "00"), t["x"], t["y"]): lab
+        for t, lab in CASES
+        if lab is not None
+    }
+    seen = {}
+    for embedding, label, meta in (ds[i] for i in range(len(ds))):
+        assert embedding.dtype == label.dtype == torch.float32
+        assert embedding.shape == (3,) and label.shape == (1,)
+        assert embedding.tolist()[:2] == [int(meta["slide"]), meta["x"] + 0.5]
+        assert embedding[2].item() == torch.tensor(1 / 3, dtype=torch.float32).item()
+        seen[meta["slide"], meta["x"], meta["y"]] = int(label.item())
+    assert seen == expected
+
+
+@pytest.mark.usefixtures("hf_cache")
+@pytest.mark.parametrize("dim", [1536, 2560])  # prov-gigapath, Virchow2
+def test_embedding_dimension_comes_from_the_data(tmp_path: Path, dim: int) -> None:
+    ds = _train_side(_write_split(tmp_path / "t", CASES, dim))
+    slides = [d for d in ds.datasets if isinstance(d, SlideEmbeddings)]
+    capped = cap_negatives(slides, cap=1, cap_seed=0, val_fold=0)
+    shapes = {tuple(d[i][0].shape) for d in capped for i in range(len(d))}
+    assert shapes == {(dim,)}
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_label_config_is_a_parameter(tmp_path: Path) -> None:
+    # the "Restricted" variant: adenoma slides are also safe for negatives
+    negative = replace(
+        CONFIG.negative, categories=(*(CONFIG.negative.categories or ()), "adenoma")
+    )
+    uri = _write_split(tmp_path / "train", CASES)
+    labels = {}
+    for name, config in [
+        ("default", CONFIG),
+        ("restricted", replace(CONFIG, negative=negative)),
+    ]:
+        ds = _train_side(uri, config)
+        labels[name] = {
+            d.slide: list(d.tiles["label"])
+            for d in ds.datasets
+            if isinstance(d, SlideEmbeddings)
+        }
+    assert labels["default"]["001"] == [1, 1]
+    assert labels["restricted"]["001"] == [1, 1, 0]  # normal tile on the adenoma
+    assert labels["default"]["002"] == labels["restricted"]["002"]
+
+
+#: a negative slide s2 on a 4 x 3 grid and positives on s1
+GRID: list[tuple[dict[str, Any], int | None]] = [
+    (_tile("s2", x) | {"y": y}, 0) for x in range(4) for y in range(3)
+] + [(_tile("s1", x, lowgrade_dysplasia=1.0) | {"y": 1}, 1) for x in (2, 0, 1)]
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_tile_order_does_not_depend_on_the_row_order(tmp_path: Path) -> None:
+    def order(cases: list[tuple[dict[str, Any], int | None]], name: str) -> Any:
+        uri = _write_split(tmp_path / name, cases, shard=2)
+        cache_dir = str(tmp_path / name / "hf")
+        capped = TileEmbeddings(
+            "train", uri, CONFIG, 1, False, neg_cap=5, cap_seed=0, cache_dir=cache_dir
+        )
+        predict = TileEmbeddingsPredict("train", uri, None, cache_dir)
+        return [
+            [(d.slide, x, y) for x, y in zip(d.tiles["x"], d.tiles["y"], strict=True)]
+            for ds in (capped, predict)
+            for d in ds.datasets
+        ]
+
+    rng = np.random.default_rng(0)
+    shuffled = [GRID[i] for i in rng.permutation(len(GRID))]
+    expected = order(GRID, "stored")
+    assert order(shuffled, "shuffled") == expected
+    assert order(GRID[::-1], "reversed") == expected
+    for tiles in expected:
+        assert tiles == sorted(tiles, key=lambda t: (t[1], t[2]))
+
+
+def test_test_final_is_refused_before_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    def download(**_: Any) -> str:
+        raise AssertionError("downloaded")
+
+    monkeypatch.setattr(
+        "rationai.mlkit.data.datasets.slides_tiles_loader.download_artifacts",
+        download,
+    )
+    with pytest.raises(PermissionError):
+        TileEmbeddings(
+            "test_final",
+            "mlflow-artifacts:/x/test_final",
+            CONFIG,
+            val_fold=0,
+            validation=True,
+            neg_cap=None,
+            cap_seed=0,
+            cache_dir="unused",
+        )
+
+
+# --- negative cap -----------------------------------------------------------------
+
+
+def _reference_subsample_per_slide(
+    rows: np.ndarray, names: np.ndarray, cap: int | None, rng: np.random.Generator
+) -> np.ndarray:
+    """Verbatim from scripts/huncrc/within_slide_cv.py at 8b5955c.
+
+    That is the cap of the exploration baseline (#23-26). Matching it is a
+    regression anchor for the procedure (seed, slide order, row order) on
+    synthetic labels, not a requirement on the selected tiles: with the new
+    labels the real negatives, and so the real selection, differ.
+    """
+    if cap is None:
+        return np.sort(rows)
+    keep = []
+    for n in np.unique(names[rows]):
+        r = rows[names[rows] == n]
+        keep.append(r if len(r) <= cap else rng.choice(r, cap, replace=False))
+    return np.sort(np.concatenate(keep)) if keep else rows[:0]
+
+
+def _slides(seed: int = 0) -> list[SlideEmbeddings]:
+    """Slides in no name order, labels shuffled within each, some under the cap."""
+    rng = np.random.default_rng(seed)
+    slides = []
+    for name, n_pos, n_neg in [
+        ("007", 2, 9),
+        ("002", 0, 12),
+        ("011", 4, 2),
+        ("005", 3, 3),
+        ("001", 1, 7),
+    ]:
+        label = rng.permutation([1] * n_pos + [0] * n_neg)
+        n = len(label)
+        tiles = Dataset.from_dict(
+            {"x": list(range(n)), "y": [0] * n, "label": label.tolist()}
+            | {"embedding": rng.random((n, 3)).tolist()}  # not exact in float32
+        )
+        slides.append(SlideEmbeddings(name, tiles))
+    return slides
+
+
+def _rows(slides: list[SlideEmbeddings]) -> list[tuple[str, int]]:
+    return [(d.slide, x) for d in slides for x in d.tiles["x"]]
+
+
+@pytest.mark.parametrize("val_fold", range(5))
+def test_cap_keeps_the_reference_rows(val_fold: int) -> None:
+    slides = _slides()
+    keys = np.array(_rows(slides), dtype=object)
+    names = keys[:, 0].astype(str)
+    labels = np.concatenate([np.asarray(d.tiles["label"]) for d in slides])
+    rng = np.random.default_rng([0, val_fold])
+    negatives = _reference_subsample_per_slide(
+        np.flatnonzero(labels == 0), names, 3, rng
+    )
+    expected = np.sort(np.concatenate([np.flatnonzero(labels == 1), negatives]))
+    expected_rows = sorted(map(tuple, keys[expected].tolist()))
+
+    capped = cap_negatives(slides, cap=3, cap_seed=0, val_fold=val_fold)
+    assert [d.slide for d in capped] == ["001", "002", "005", "007", "011"]
+    assert _rows(capped) == expected_rows
+
+
+def test_cap_keeps_positives_and_small_slides() -> None:
+    slides = _slides()
+    capped = {d.slide: d for d in cap_negatives(slides, cap=3, cap_seed=0, val_fold=0)}
+    for d in slides:
+        label = np.asarray(d.tiles["label"])
+        out = np.asarray(capped[d.slide].tiles["label"])
+        assert (out == 1).sum() == (label == 1).sum()
+        assert (out == 0).sum() == min((label == 0).sum(), 3)
+        if (label == 0).sum() <= 3:
+            assert capped[d.slide] is d
+
+
+def test_cap_is_drawn_once() -> None:
+    capped = cap_negatives(_slides(), cap=3, cap_seed=0, val_fold=1)
+    loader: DataLoader[Any] = DataLoader(ConcatDataset(capped), shuffle=True)
+    epochs = [sorted((m["slide"][0], int(m["x"])) for _, _, m in loader) for _ in "ab"]
+    assert epochs[0] == epochs[1] == sorted(_rows(capped))
+    again = cap_negatives(_slides(), cap=3, cap_seed=0, val_fold=1)
+    assert _rows(again) == _rows(capped)
+
+
+# --- scaler and class weights ---------------------------------------------------
+
+
+def _embeddings(slides: list[SlideEmbeddings]) -> np.ndarray:
+    return np.concatenate(
+        [np.asarray(d.tiles["embedding"][:], dtype=np.float32) for d in slides]
+    )
+
+
+def test_scaler_is_fitted_on_the_capped_training_tiles() -> None:
+    slides = _slides()
+    capped = cap_negatives(slides, cap=3, cap_seed=0, val_fold=0)
+    scaler = fit_scaler(capped, batch_size=2, min_std=1e-8)
+    # one fit on the same float32 rows; only the float64 summation order differs
+    expected = StandardScaler().fit(_embeddings(capped))
+    assert scaler.n_samples_seen_ == expected.n_samples_seen_ == 24
+    np.testing.assert_allclose(scaler.mean_, expected.mean_, rtol=1e-12)
+    np.testing.assert_allclose(scaler.var_, expected.var_, rtol=1e-12)
+    np.testing.assert_allclose(scaler.scale_, expected.scale_, rtol=1e-12)
+    uncapped = StandardScaler().fit(_embeddings(slides))
+    assert not np.allclose(scaler.mean_, uncapped.mean_, rtol=1e-6)
+
+
+@pytest.mark.parametrize("dim", [1536, 2560])
+def test_scaler_takes_its_dimension_from_the_data(dim: int) -> None:
+    rows = np.random.default_rng(0).random((5, dim)).tolist()
+    tiles = Dataset.from_dict({"embedding": rows, "label": [1, 0, 0, 1, 0]})
+    scaler = fit_scaler([SlideEmbeddings("001", tiles)], batch_size=2, min_std=1e-8)
+    assert scaler.mean_.shape == scaler.scale_.shape == (dim,)
+
+
+def test_scaler_does_not_blow_up_a_dead_dimension() -> None:
+    # columns: normal, dead (std ~1e-9), constant, small but alive (std ~1e-6)
+    rng = np.random.default_rng(0)
+    columns = np.array([1.0, 1e-9, 0.0, 1e-6]) * rng.normal(size=(1000, 4))
+    columns[:, 2] += 2
+    rows = columns.astype(np.float32)
+    tiles = Dataset.from_dict({"embedding": rows.tolist(), "label": [0] * 1000})
+    slides = [SlideEmbeddings("001", tiles)]
+    plain = StandardScaler().fit(rows)
+    assert plain.scale_[1] < 1e-8 and plain.scale_[2] == 1.0  # sklearn alone
+    scaler = fit_scaler(slides, batch_size=128, min_std=1e-8)
+    assert scaler.scale_[1] == scaler.scale_[2] == 1.0
+    for alive in (0, 3):
+        np.testing.assert_allclose(scaler.scale_[alive], plain.scale_[alive], rtol=1e-6)
+    assert fit_scaler(slides, batch_size=128, min_std=0.0).scale_[1] < 1e-8
+
+
+def test_class_weights_come_from_the_capped_training_labels() -> None:
+    capped = cap_negatives(_slides(), cap=3, cap_seed=0, val_fold=0)
+    # 10 positives, negatives 3 + 3 + 2 + 3 + 3 after the cap (33 before)
+    assert class_weights(capped) == (24 / (2 * 14), 24 / (2 * 10))
+    assert class_weights(_slides()) == (43 / (2 * 33), 43 / (2 * 10))
+    assert {type(w) for w in class_weights(capped)} == {float}
+
+
+def test_class_weights_need_both_classes() -> None:
+    tiles = Dataset.from_dict({"label": [0, 0]})
+    with pytest.raises(ValueError, match="both classes"):
+        class_weights([SlideEmbeddings("001", tiles)])

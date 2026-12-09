@@ -1,0 +1,43 @@
+# One validation fold of the HunCRC train split (IBD-49). Train and val read the
+# same split artifact: val holds the slides of val_fold, train all other slides.
+# The dataset config (from #13) lists the artifacts of every embedding model;
+# the experiment picks one with embedding_model. test_final is listed there but
+# never read (ml/data/splits.py).
+defaults:
+  - /dataset@_global_.dataset: huncrc/embedded/mpp049
+  - /labels@_global_.labels: huncrc
+  - predict: val_fold # or data/predict=test_preliminary
+  - _self_
+
+_target_: ml.data.DataModule
+embedding_model: ??? # set in the experiment config, e.g. prov-gigapath
+batch_size: ???
+num_workers: ???
+# A dimension whose training std is below this is not scaled: sklearn would
+# divide a dead dimension (std ~1e-9) by almost zero and make it the largest
+# feature. Safeguard only: on 20 train slides of the old prov-gigapath
+# embeddings the smallest std was 0.056.
+min_std: 1.0e-8
+predict_num_workers: 0 # one predict loader per slide, so no workers to keep alive
+
+train:
+  _target_: ml.data.datasets.embeddings.TileEmbeddings
+  split: train
+  uri: ${dataset.mlflow_uris.embeddings.${..embedding_model}.train}
+  labels: ${labels}
+  val_fold: ???
+  validation: false
+  neg_cap: 5000 # negatives per slide, drawn once before the first epoch
+  cap_seed: ???
+  cache_dir: ??? # HF Arrow copy of the split's tables, tens of GB
+
+val:
+  _target_: ml.data.datasets.embeddings.TileEmbeddings
+  split: train
+  uri: ${dataset.mlflow_uris.embeddings.${..embedding_model}.train}
+  labels: ${labels}
+  val_fold: ${..train.val_fold}
+  validation: true
+  neg_cap: null # validation is never capped
+  cap_seed: ${..train.cap_seed}
+  cache_dir: ${..train.cache_dir}

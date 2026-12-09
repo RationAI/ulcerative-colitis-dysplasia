@@ -1,0 +1,31 @@
+cohort: huncrc
+annotation_format: qupath
+
+data_path: /mnt/data/Public/Public/colorectum/TCIA_HunCRC
+project_path: /mnt/projects/huncrc_dysplasia
+slides_path: /mnt/data/Public/Public/colorectum/TCIA_HunCRC/PKG - Hungarian-Colorectal-Screening_v2
+tiles_path: /mnt/data/Public/Public/colorectum/TCIA_HunCRC/PKG - Hungarian-Colorectal-Screening_ML-dataset/ML_dataset
+
+regex_pattern: '^\d{3}\.mrxs$'
+
+annot_path: ${.project_path}/preprocessing/annotations
+
+#: Per-slide CATEGORY / polyp type (IBD-45); joined into the dataset table.
+slide_level_annotations: ${.data_path}/slide_level_annotations.csv
+
+#: Slides dropped from the pipeline (IBD-45): 043/140/135 by name, and
+#: sessile / traditional serrated polyps by type.
+excluded_slides: ["043", "140", "135"]
+excluded_polyp_types: ["sessile_serrated", "traditional_serrated"]
+
+target_groups:
+  - "lowgrade_dysplasia"
+  - "highgrade_dysplasia"
+  - "normal"
+  - "inflammation"
+  - "adenocarcinoma"
+  - "suspicious_for_invasion"
+  - "lymphovascular_invasion"
+  - "tumor_necrosis"
+  - "artifact"
+  - "resection_edge"
