@@ -312,14 +312,15 @@ def main() -> int:
                     **{f"polygons_{name}": n for name, n in per_class.items()},
                 }
             )
-            #: Per-slide summary instead of the JSONs themselves (~37 MB for the
-            #: full set, which live on storage and are regenerable).
             with tempfile.TemporaryDirectory() as tmpdir:
                 summary_path = Path(tmpdir) / "summary.json"
                 summary_path.write_text(
                     json.dumps({"slides": slides_summary, "per_class": per_class})
                 )
                 mlflow.log_artifact(str(summary_path))
+            #: Attach the full annotation output, including files already present
+            #: from a previous run (marked "exists" in the summary above).
+            mlflow.log_artifacts(str(out_dir), artifact_path="annotations")
     elif not args.no_mlflow:
         print("MLFLOW_TRACKING_URI unset; skipping MLflow logging")
 
