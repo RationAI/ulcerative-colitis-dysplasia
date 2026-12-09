@@ -65,7 +65,7 @@ def test_train_experiments_follow_the_protocol(
         0.01,
         0.5,
     )
-    assert model.class_weighting is False
+    assert model.class_weighting is True
     assert model.min_std == 1e-8
     data = config.data
     assert (data.embedding_model, data.batch_size) == (MODEL, 512)
@@ -83,6 +83,15 @@ def test_the_model_config_builds_the_classifier(experiment: str) -> None:
         [(1536, 1)] if experiment == "linear" else [(1536, 512), (512, 256), (256, 1)]
     )
     assert [(m.in_features, m.out_features) for m in linear] == expected
+
+
+@pytest.mark.parametrize("experiment", ["linear", "mlp"])
+def test_the_unweighted_variant_is_an_override(experiment: str) -> None:
+    config = _compose(experiment, *RUN_INPUTS, "model.class_weighting=false")
+    assert config.model.class_weighting is False
+    assert config.metadata.hyperparams.class_weighting is False
+    model = instantiate(config.model)
+    assert isinstance(model, TileClassifier) and model.class_weighting is False
 
 
 @pytest.mark.parametrize("missing", RUN_INPUTS)

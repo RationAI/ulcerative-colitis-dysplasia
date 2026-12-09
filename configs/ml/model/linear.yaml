@@ -8,7 +8,9 @@ decode_head:
 in_features: ??? # embedding size of the experiment's embedding model
 lr: 1.0e-4
 weight_decay: 0.01
-class_weighting: false # true: both classes weigh the same in the BCE (C/E of A-E)
+# Per-tile weighted BCE, both classes weigh the same, as the HunCRCHead
+# protocol (C/E of A-E); model.class_weighting=false gives the unweighted B/D.
+class_weighting: true
 # A dimension whose training std is below this is not scaled: sklearn would
 # divide a dead dimension (std ~1e-9) by almost zero and make it the largest
 # feature. Safeguard only: on 20 train slides of the old prov-gigapath
