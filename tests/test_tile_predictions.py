@@ -52,11 +52,10 @@ def _add_empty_slide(uri: str) -> None:
     pq.write_table(pa.Table.from_pylist([*rows[:at], empty, *rows[at:]]), path)
 
 
-def _artifacts(
-    client: MlflowClient, run_id: str, root: Path
-) -> dict[str, pd.DataFrame]:
+def _artifacts(client: MlflowClient, run_id: str, root: Path) -> dict[str, Path]:
+    """The logged prediction files by slide, downloaded but not read."""
     local = Path(client.download_artifacts(run_id, "predictions", str(root)))
-    return {p.stem: pd.read_parquet(p) for p in sorted(local.glob("*.parquet"))}
+    return {p.stem: p for p in local.iterdir()}
 
 
 def test_one_file_per_predicted_slide(
@@ -86,8 +85,11 @@ def test_one_file_per_predicted_slide(
     slides = [d.slide for d in data.predict.datasets]
     assert slides == ["103", "199", "104"]
     assert len(data.predict.slides) == 7
-    files = _artifacts(MlflowClient(tracking), logger.run_id or "", tmp_path / "out")
-    assert set(files) == {"103", "104"}  # 199 has no tiles, so no file
+    paths = _artifacts(MlflowClient(tracking), logger.run_id or "", tmp_path / "out")
+    # 199 has no tiles, so no file; the names first, so a stray or empty
+    # file fails here and not in the parquet reader
+    assert {p.name for p in paths.values()} == {"103.parquet", "104.parquet"}
+    files = {slide: pd.read_parquet(p) for slide, p in paths.items()}
     assert [
         r.getMessage()
         for r in caplog.records
@@ -160,7 +162,9 @@ def test_python_m_ml_predicts_with_the_trained_checkpoint(tmp_path: Path) -> Non
     (predicted,) = client.search_runs([predict.experiment_id])
     assert predicted.info.status == "FINISHED"
     assert predicted.info.run_name == "HunCRC linear predict fold 1"
-    files = _artifacts(client, predicted.info.run_id, tmp_path / "out")
+    paths = _artifacts(client, predicted.info.run_id, tmp_path / "out")
+    assert {p.name for p in paths.values()} == {"103.parquet", "104.parquet"}
+    files = {slide: pd.read_parquet(p) for slide, p in paths.items()}
     assert {name: len(t) for name, t in files.items()} == {"103": 9, "104": 5}
     for table in files.values():
         assert table["prediction"].between(0, 1).all()
