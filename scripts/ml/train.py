@@ -1,0 +1,31 @@
+from kube_jobs import storage, submit_job
+
+
+# One validation fold of one head; ml/__main__.py logs the torch/CUDA/driver
+# environment as run parameters before training.
+submit_job(
+    job_name="ulcerative-colitis-dysplasia-ml-train-...",
+    username=...,
+    public=True,  # HunCRC is public data
+    gpu="mig-1g.10gb",
+    cpu=8,
+    memory="32Gi",
+    shm="16Gi",
+    script=[
+        (
+            "git clone --branch diploma-thesis "  # or: git checkout <commit>
+            "https://github.com/RationAI/ulcerative-colitis-dysplasia.git workdir"
+        ),
+        "cd workdir",
+        "git log -1 --format='%H %s'",
+        "uv sync --frozen",
+        "nvidia-smi || cat /proc/driver/nvidia/version || echo 'no NVIDIA driver'",
+        (
+            "uv run -m ml +experiment=ml/train/... "
+            "data.train.val_fold=... "
+            "data.train.cache_dir=/mnt/projects/... "
+            "data.num_workers=..."
+        ),
+    ],
+    storage=[storage.public.PROJECTS],
+)
