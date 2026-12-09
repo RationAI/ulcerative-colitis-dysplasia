@@ -3764,7 +3764,7 @@ requires-dist = [
     { name = "ray", extras = ["data"], specifier = ">=2.40.0" },
     { name = "scikit-learn" },
     { name = "shapely" },
-    { name = "torch", specifier = ">=2.15.0" },
+    { name = "torch", specifier = ">=2.9.0" },
     { name = "torchmetrics", specifier = ">=1.4.1" },
     { name = "tqdm" },
 ]
