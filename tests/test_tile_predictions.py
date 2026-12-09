@@ -1,0 +1,166 @@
+"""The per-slide prediction files -- synthetic data, local MLflow only."""
+
+import logging
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import mlflow
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+from lightning import LightningModule, Trainer
+from mlflow import MlflowClient
+from rationai.mlkit.lightning.loggers import MLFlowLogger
+from torch import Tensor
+
+from ml.callbacks import TilePredictions
+from ml.typing import PredictInput
+from tests.test_data_module import DIM, MODEL, _data_module, _write_split
+
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+class FirstFeature(LightningModule):
+    """Predicts the first embedding feature, so each row can be checked."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.layer = torch.nn.Linear(1, 1)
+
+    def predict_step(
+        self, batch: PredictInput, batch_idx: int, dataloader_idx: int = 0
+    ) -> Tensor:
+        return batch[0][:, 0]
+
+
+def _add_empty_slide(uri: str) -> None:
+    """Slide 199 of fold 1 without tiles, between 103 and 104."""
+    path = Path(uri, "slides/0.parquet")
+    rows = pq.read_table(path).to_pylist()
+    empty = {
+        "id": "id199",
+        "path": "/d/199.mrxs",
+        "category": "negative",
+        "polyp_type": "Not_applicable",
+        "fold": 1,
+    }
+    at = [r["id"] for r in rows].index("id103") + 1
+    pq.write_table(pa.Table.from_pylist([*rows[:at], empty, *rows[at:]]), path)
+
+
+def _artifacts(
+    client: MlflowClient, run_id: str, root: Path
+) -> dict[str, pd.DataFrame]:
+    local = Path(client.download_artifacts(run_id, "predictions", str(root)))
+    return {p.stem: pd.read_parquet(p) for p in sorted(local.glob("*.parquet"))}
+
+
+def test_one_file_per_predicted_slide(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    uri = _write_split(tmp_path / "train")
+    _add_empty_slide(uri)
+    data = _data_module(uri, tmp_path / "hf", 1, 3)
+    tracking = f"sqlite:///{tmp_path / 'mlflow.db'}"  # local, never the server
+    logger = MLFlowLogger(experiment_name="test", tracking_uri=tracking)
+    trainer = Trainer(
+        accelerator="cpu",
+        logger=logger,
+        callbacks=[TilePredictions()],
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger="ml.callbacks.tile_predictions"):
+            trainer.predict(FirstFeature(), datamodule=data)
+    finally:
+        mlflow.end_run()  # the mlkit logger starts the run in this process
+
+    # the loaders are fold 1 only (103, 199, 104), the slide table is the whole
+    # split: predict.slides[dataloader_idx] would name 101, 102, 103
+    slides = [d.slide for d in data.predict.datasets]
+    assert slides == ["103", "199", "104"]
+    assert len(data.predict.slides) == 7
+    files = _artifacts(MlflowClient(tracking), logger.run_id or "", tmp_path / "out")
+    assert set(files) == {"103", "104"}  # 199 has no tiles, so no file
+    assert [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "ml.callbacks.tile_predictions"
+    ] == ["Slide 199 has no tiles: no prediction file"]
+    for dataset in data.predict.datasets:
+        if dataset.slide == "199":
+            continue
+        table = files[dataset.slide]
+        assert list(table.columns) == ["x", "y", "prediction"]
+        expected = [dataset[i] for i in range(len(dataset))]  # (x, y) order
+        assert table["x"].tolist() == [m["x"] for _, m in expected]
+        assert table["y"].tolist() == [m["y"] for _, m in expected]
+        assert table["prediction"].tolist() == [float(e[0]) for e, _ in expected]
+        assert table["prediction"].dtype == "float32"
+
+
+def test_python_m_ml_predicts_with_the_trained_checkpoint(tmp_path: Path) -> None:
+    split = _write_split(tmp_path / "split")
+    tracking = f"sqlite:///{tmp_path / 'mlflow.db'}"  # local, never the server
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "PYTHONPATH": str(REPO),
+        "MLFLOW_TRACKING_URI": tracking,
+    }
+    common = [
+        "data.train.val_fold=1",
+        f"data.train.cache_dir={tmp_path / 'hf'}",
+        "data.num_workers=0",
+        f"dataset.mlflow_uris.embeddings.{MODEL}.train={split}",
+        f"model.in_features={DIM}",
+        "data.batch_size=4",
+        "data.train.neg_cap=3",
+        "+trainer.accelerator=cpu",
+    ]
+
+    def run(*overrides: str) -> None:
+        result = subprocess.run(
+            [sys.executable, "-m", "ml", *overrides, *common],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+
+    client = MlflowClient(tracking)
+    run(
+        "+experiment=ml/train/linear",
+        "trainer.max_epochs=1",
+        "metadata.experiment_name=train",
+    )
+    train = client.get_experiment_by_name("train")
+    assert train is not None
+    (trained,) = client.search_runs([train.experiment_id])
+    (best,) = client.list_artifacts(trained.info.run_id, "checkpoints")
+    checkpoint = client.download_artifacts(
+        trained.info.run_id, f"{best.path}/checkpoint.ckpt", str(tmp_path / "ckpt")
+    )
+
+    run(
+        "+experiment=ml/predict/linear",
+        f"checkpoint={checkpoint}",
+        "metadata.experiment_name=predict",
+    )
+    predict = client.get_experiment_by_name("predict")
+    assert predict is not None
+    (predicted,) = client.search_runs([predict.experiment_id])
+    assert predicted.info.status == "FINISHED"
+    assert predicted.info.run_name == "HunCRC linear predict fold 1"
+    files = _artifacts(client, predicted.info.run_id, tmp_path / "out")
+    assert {name: len(t) for name, t in files.items()} == {"103": 9, "104": 5}
+    for table in files.values():
+        assert table["prediction"].between(0, 1).all()
