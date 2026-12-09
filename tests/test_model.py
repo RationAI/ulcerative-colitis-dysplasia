@@ -6,7 +6,7 @@ from typing import Any, cast
 import numpy as np
 import pytest
 import torch
-from lightning import Trainer
+from lightning import Callback, LightningModule, Trainer
 from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.preprocessing import StandardScaler
 from torch import nn
@@ -24,13 +24,15 @@ def _model(class_weighting: bool = True, hidden_dims: tuple[int, ...] = ()) -> A
         EmbeddingClassifier(DIM, hidden_dims=hidden_dims, dropout=0.0),
         in_features=DIM,
         lr=0.1,
-        weight_decay=0.01,
+        weight_decay=0.05,  # not AdamW's default 0.01
         class_weighting=class_weighting,
         min_std=1e-8,
     )
 
 
-def _trainer(root: Path, max_epochs: int = 1) -> Trainer:
+def _trainer(
+    root: Path, max_epochs: int = 1, callbacks: list[Callback] | None = None
+) -> Trainer:
     return Trainer(
         accelerator="cpu",
         max_epochs=max_epochs,
@@ -40,6 +42,7 @@ def _trainer(root: Path, max_epochs: int = 1) -> Trainer:
         enable_model_summary=False,
         num_sanity_val_steps=0,
         default_root_dir=root,
+        callbacks=callbacks,
     )
 
 
@@ -190,6 +193,64 @@ def test_without_a_scaler_validate_and_predict_fail(tmp_path: Path, stage: str) 
         getattr(_trainer(tmp_path), stage)(_model(), datamodule=data)
 
 
+# --- validation metrics per epoch ---------------------------------------------------
+
+
+class ValRecorder(Callback):
+    """Per epoch: what was logged for validation, and the model's own val logits."""
+
+    def __init__(self) -> None:
+        self.epochs: list[tuple[dict[str, float], torch.Tensor, torch.Tensor]] = []
+
+    def on_train_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        # validation of this epoch has run; the weights have not changed since
+        data = cast("DataModule", trainer.datamodule)  # type: ignore[attr-defined]
+        pl_module.eval()
+        with torch.no_grad():
+            batches = list(data.val_dataloader())
+            logits = torch.cat([pl_module(b[0]) for b in batches]).squeeze(1)
+        pl_module.train()
+        label = torch.cat([b[1] for b in batches]).squeeze(1)
+        logged = {
+            k: float(v)
+            for k, v in trainer.callback_metrics.items()
+            if k.startswith("validation/")
+        }
+        self.epochs.append((logged, logits, label))
+
+
+def _recorded(tmp_path: Path, max_epochs: int) -> tuple[Any, ValRecorder]:
+    data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
+    model, recorder = _model(), ValRecorder()
+    _trainer(tmp_path, max_epochs, [recorder]).fit(model, datamodule=data)
+    assert len(recorder.epochs) == max_epochs
+    return model, recorder
+
+
+def test_each_epoch_logs_the_auprc_of_its_own_scores(tmp_path: Path) -> None:
+    _, recorder = _recorded(tmp_path, max_epochs=3)
+    (_, first, _), *_, (_, last, _) = recorder.epochs
+    assert not torch.equal(first, last)  # the scores move between epochs
+    for logged, logits, label in recorder.epochs:
+        score = logits.sigmoid().numpy()
+        np.testing.assert_allclose(
+            logged["validation/AUPRC"],
+            average_precision_score(label.numpy(), score),
+            rtol=1e-6,
+        )
+        np.testing.assert_allclose(
+            logged["validation/AUROC"], roc_auc_score(label.numpy(), score), rtol=1e-6
+        )
+
+
+def test_the_validation_loss_is_the_unweighted_mean_bce(tmp_path: Path) -> None:
+    model, recorder = _recorded(tmp_path, max_epochs=1)
+    assert model.class_weights == (17 / (2 * 11), 17 / (2 * 6))  # training is weighted
+    ((logged, logits, label),) = recorder.epochs
+    bce = nn.functional.binary_cross_entropy_with_logits(logits, label)
+    np.testing.assert_allclose(logged["validation/loss"], float(bce), rtol=1e-6)
+
+
 # --- steps ------------------------------------------------------------------------
 
 
@@ -243,4 +304,4 @@ def test_only_the_head_is_optimised() -> None:
     assert {id(p) for p in group["params"]} == {
         id(p) for p in model.decode_head.parameters()
     }
-    assert (group["lr"], group["weight_decay"]) == (0.1, 0.01)
+    assert (group["lr"], group["weight_decay"]) == (0.1, 0.05)
