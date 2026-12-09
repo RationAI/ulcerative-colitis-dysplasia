@@ -3734,6 +3734,7 @@ dependencies = [
 dev = [
     { name = "ipykernel" },
     { name = "mypy" },
+    { name = "pytest" },
     { name = "ruff" },
 ]
 job = [
@@ -3771,6 +3772,7 @@ requires-dist = [
 dev = [
     { name = "ipykernel" },
     { name = "mypy" },
+    { name = "pytest" },
     { name = "ruff" },
 ]
 job = [{ name = "rationai-kube-jobs", git = "ssh://git@gitlab.ics.muni.cz/rationai/infrastructure/kube-jobs" }]
