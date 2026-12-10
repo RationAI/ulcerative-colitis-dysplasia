@@ -19,6 +19,7 @@ submit_job(
         ),
         "cd workdir",
         "export MLFLOW_TRACKING_USERNAME='...'",
+        # an MLflow API access token, never the account password
         "export MLFLOW_TRACKING_PASSWORD='...'",
         "export MLFLOW_TRACKING_URI='https://mlflow.rationai.cloud.e-infra.cz/'",
         "git log -1 --format='%H %s'",
