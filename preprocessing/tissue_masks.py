@@ -1,4 +1,3 @@
-import tempfile
 from pathlib import Path
 from typing import cast
 
@@ -38,27 +37,30 @@ def process_slide(slide_path: str, level: int, output_path: Path) -> None:
 @hydra.main(config_path="../configs", config_name="preprocessing", version_base=None)
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
-    dataset_path = Path(
+    dataset = pd.read_csv(
         mlflow.artifacts.download_artifacts(
             artifact_uri=config.dataset.mlflow_uris.dataset
         )
     )
-    dataset = pd.read_csv(dataset_path)
+    if config.max_slides:
+        dataset = dataset.head(config.max_slides)
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmpdir_path = Path(tmpdir)
+    #: Persistent on-disk output (not a temp dir), so masks survive the job
+    #: and reruns can be inspected; also logged to MLflow once all are done.
+    output_path = Path(config.output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
 
-        process_items(
-            dataset["slide_path"],
-            process_item=process_slide,
-            fn_kwargs={
-                "level": config.level,
-                "output_path": tmpdir_path,
-            },
-            max_concurrent=config.max_concurrent,
-        )
+    process_items(
+        dataset["slide_path"],
+        process_item=process_slide,
+        fn_kwargs={
+            "level": config.level,
+            "output_path": output_path,
+        },
+        max_concurrent=config.max_concurrent,
+    )
 
-        logger.log_artifacts(str(tmpdir_path), config.mlflow_artifact_path)
+    logger.log_artifacts(str(output_path), config.mlflow_artifact_path)
 
 
 if __name__ == "__main__":

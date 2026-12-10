@@ -1,7 +1,11 @@
 # @package _global_
 
+#: Fresh location so master-rerun outputs don't mix with the legacy IBD ones.
+output_dir: ${dataset.project_path}/master_rerun/tissue_masks
 level: 3
 max_concurrent: 4
+#: 0 = all slides; e.g. 5 for a smoke-test job
+max_slides: 0
 mlflow_artifact_path: "tissue_masks"
 
 metadata:
