@@ -183,3 +183,6 @@ lightning_logs/
 
 # Project
 /data
+
+# Claude Code (personal, local-only)
+.claude/settings.local.json

@@ -1,13 +1,12 @@
 cohort: huncrc
 
 data_path: /mnt/data/Public/Public/colorectum/TCIA_HunCRC
-project_path: /mnt/projects/huncrc_dysplasia
+project_path: /mnt/projects/inflammatory_bowel_disease/ulcerative_colitis_dysplasia/huncrc
 slides_path: /mnt/data/Public/Public/colorectum/TCIA_HunCRC/PKG - Hungarian-Colorectal-Screening_v2
-tiles_path: /mnt/data/Public/Public/colorectum/TCIA_HunCRC/PKG - Hungarian-Colorectal-Screening_ML-dataset/ML_dataset
+annot_path: /mnt/data/Public/Public/colorectum/TCIA_HunCRC/annotations
 
 regex_pattern: '^\d{3}\.mrxs$'
 
-annot_path: ${.project_path}/preprocessing/annotations
 
 target_groups:
   - "lowgrade_dysplasia"
