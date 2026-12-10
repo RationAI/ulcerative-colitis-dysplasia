@@ -5,7 +5,7 @@ from kube_jobs import storage, submit_job
 # environment as run parameters before training.
 submit_job(
     job_name="ulcerative-colitis-dysplasia-ml-train-...",
-    username=...,
+    username="adryana-kachalavova",
     public=True,  # HunCRC is public data
     gpu="mig-1g.10gb",
     cpu=8,
@@ -17,6 +17,9 @@ submit_job(
             "https://github.com/RationAI/ulcerative-colitis-dysplasia.git workdir"
         ),
         "cd workdir",
+        "export MLFLOW_TRACKING_USERNAME='...'",
+        "export MLFLOW_TRACKING_PASSWORD='...'",
+        "export MLFLOW_TRACKING_URI='https://mlflow.rationai.cloud.e-infra.cz/'",
         "git log -1 --format='%H %s'",
         "uv sync --frozen",
         "nvidia-smi || cat /proc/driver/nvidia/version || echo 'no NVIDIA driver'",
