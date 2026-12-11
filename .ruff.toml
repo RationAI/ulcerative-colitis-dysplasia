@@ -9,7 +9,7 @@ docstring-code-format = true # Enable reformatting of code snippets in docstring
 unfixable = [
     "ERA", # do not autoremove commented out code
 ]
-extend-select = [
+extend-select = 
     "B",   # flake8-bugbear
     "C4",  # flake8-comprehensions
     "ERA", # flake8-eradicate/eradicate
