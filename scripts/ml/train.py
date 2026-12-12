@@ -22,6 +22,7 @@ submit_job(
         "export MLFLOW_TRACKING_PASSWORD='...'",
         "export MLFLOW_TRACKING_URI='https://mlflow.rationai.cloud.e-infra.cz/'",
         "git log -1 --format='%H %s'",
+        "export UV_HTTP_TIMEOUT=600",  # the default 30s dropped imagecodecs mid-download once
         "uv sync --frozen",
         "nvidia-smi || cat /proc/driver/nvidia/version || echo 'no NVIDIA driver'",
         (
