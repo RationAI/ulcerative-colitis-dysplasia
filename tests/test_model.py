@@ -59,6 +59,10 @@ def _train_embeddings(data: DataModule) -> np.ndarray:
     ).astype(np.float32)
 
 
+# w_pos / w_neg of the capped train of _write_split, w = n / (2 * n_class)
+POS_WEIGHT = torch.tensor([(17 / (2 * 6)) / (17 / (2 * 11))])
+
+
 # --- scaler and class weights -----------------------------------------------------
 
 
@@ -75,14 +79,14 @@ def test_the_buffers_are_the_scaler_of_the_capped_train(tmp_path: Path) -> None:
     np.testing.assert_allclose(model.mean, expected.mean_.astype(np.float32))
     np.testing.assert_allclose(model.scale, expected.scale_.astype(np.float32))
     # train 101, 102, 105, 106: 6 positives, 3 + 2 + 3 + 3 negatives
-    assert model.class_weights == (17 / (2 * 11), 17 / (2 * 6))
+    assert torch.equal(model.criterion.pos_weight, POS_WEIGHT)
 
 
-def test_without_class_weighting_there_are_no_weights(tmp_path: Path) -> None:
+def test_without_class_weighting_pos_weight_stays_one(tmp_path: Path) -> None:
     data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
     model = _model(class_weighting=False)
     _trainer(tmp_path).fit(model, datamodule=data)
-    assert model.class_weights is None
+    assert torch.equal(model.criterion.pos_weight, torch.ones(1))
 
 
 def test_dead_dimension_is_not_scaled(tmp_path: Path) -> None:
@@ -114,10 +118,16 @@ def test_the_buffers_follow_the_model_device() -> None:
     assert model.mean.device.type == model.scale.device.type == "meta"
 
 
-def test_the_checkpoint_holds_the_scaler_but_not_the_weights() -> None:
-    model = _model(hidden_dims=(3,))
+@pytest.mark.parametrize("class_weighting", [True, False])
+def test_the_checkpoint_holds_the_scaler_and_pos_weight(class_weighting: bool) -> None:
+    model = _model(class_weighting, hidden_dims=(3,))
     head = {f"decode_head.{k}" for k in model.decode_head.state_dict()}
-    assert set(model.state_dict()) == {"mean", "scale", *head}
+    assert set(model.state_dict()) == {
+        "mean",
+        "scale",
+        "criterion.pos_weight",
+        *head,
+    }
 
 
 # --- checkpoint ---------------------------------------------------------------------
@@ -142,7 +152,8 @@ def test_validate_takes_the_scaler_from_the_checkpoint(tmp_path: Path) -> None:
     trainer.validate(restored, datamodule=data, ckpt_path=ckpt)
     assert torch.equal(restored.mean, fitted.mean)
     assert torch.equal(restored.scale, fitted.scale)
-    assert restored.class_weights is None  # weights are for training only
+    # the validation loss is weighted like the training loss it is compared to
+    assert torch.equal(restored.criterion.pos_weight, POS_WEIGHT)
     # the logged metrics are those of the fitted model on the val fold
     fitted.eval()
     with torch.no_grad():
@@ -177,12 +188,13 @@ def test_predict_takes_the_scaler_from_the_checkpoint(tmp_path: Path) -> None:
     torch.testing.assert_close(predicted, logits.sigmoid().squeeze(1))
 
 
-def test_a_resumed_fit_recomputes_the_class_weights(tmp_path: Path) -> None:
+def test_a_resumed_fit_keeps_the_pos_weight(tmp_path: Path) -> None:
     fitted, ckpt, uri = _checkpoint(tmp_path)
     resumed = _model()
     data = _data_module(uri, tmp_path / "hf")
     _trainer(tmp_path, max_epochs=2).fit(resumed, datamodule=data, ckpt_path=ckpt)
-    assert resumed.class_weights == fitted.class_weights is not None
+    assert torch.equal(fitted.criterion.pos_weight, POS_WEIGHT)
+    assert torch.equal(resumed.criterion.pos_weight, POS_WEIGHT)
     assert torch.equal(resumed.mean, fitted.mean)
 
 
@@ -243,11 +255,13 @@ def test_each_epoch_logs_the_auprc_of_its_own_scores(tmp_path: Path) -> None:
         )
 
 
-def test_the_validation_loss_is_the_unweighted_mean_bce(tmp_path: Path) -> None:
+def test_the_validation_loss_is_weighted_like_training(tmp_path: Path) -> None:
     model, recorder = _recorded(tmp_path, max_epochs=1)
-    assert model.class_weights == (17 / (2 * 11), 17 / (2 * 6))  # training is weighted
+    assert torch.equal(model.criterion.pos_weight, POS_WEIGHT)
     ((logged, logits, label),) = recorder.epochs
-    bce = nn.functional.binary_cross_entropy_with_logits(logits, label)
+    bce = nn.functional.binary_cross_entropy_with_logits(
+        logits, label, pos_weight=POS_WEIGHT
+    )
     np.testing.assert_allclose(logged["validation/loss"], float(bce), rtol=1e-6)
 
 
@@ -270,14 +284,15 @@ def _unscaled(model: Any) -> Any:
 
 def test_the_loss_weighs_each_tile_by_its_class() -> None:
     model = _unscaled(_model())
-    model.class_weights = (0.75, 1.5)
+    model.criterion.pos_weight.fill_(1.5 / 0.75)  # w_pos / w_neg
     x, y, metadata = _batch()
     bce = nn.functional.binary_cross_entropy_with_logits(
         model.decode_head(x), y, reduction="none"
     )
+    # the per-tile weighting by w_pos and w_neg, divided by the constant w_neg
     weights = torch.where(y == 1, 1.5, 0.75)
     torch.testing.assert_close(
-        model.training_step((x, y, metadata)), (bce * weights).mean()
+        model.training_step((x, y, metadata)), (bce * weights).mean() / 0.75
     )
 
 

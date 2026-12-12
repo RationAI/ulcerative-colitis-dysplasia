@@ -26,10 +26,15 @@ class TileClassifier(LightningModule):
     checkpoint use them, and without one they refuse to run. Dimensions whose
     std is below ``min_std`` are not scaled (see ``fit_scaler``).
 
-    With ``class_weighting`` the per-tile BCE is weighted so that both classes
-    weigh the same. The weights are recomputed by every ``setup("fit")``, also
-    when a fit resumes, and are not saved: the cap is seeded and reads the
-    tiles in a fixed order, so the training tiles are always the same.
+    With ``class_weighting`` ``setup("fit")`` sets the ``pos_weight`` of the BCE
+    to ``w_pos / w_neg`` (see ``class_weights``), so that both classes weigh the
+    same; without it ``pos_weight`` stays 1. The criterion is built in
+    ``__init__``, so ``criterion.pos_weight`` is in every state_dict and a
+    training checkpoint loads into a model built for validate or predict. A
+    resumed fit takes ``pos_weight`` from the checkpoint, which Lightning loads
+    after ``setup``; it is the same value, because the cap is seeded and reads
+    the tiles in a fixed order. The validation loss uses the same criterion as
+    the training loss, so the two curves are comparable.
     """
 
     mean: Tensor
@@ -53,8 +58,7 @@ class TileClassifier(LightningModule):
         # NaN until fitted or loaded, so a missing scaler cannot go unnoticed
         self.register_buffer("mean", torch.full((in_features,), torch.nan))
         self.register_buffer("scale", torch.full((in_features,), torch.nan))
-        self.class_weights: tuple[float, float] | None = None
-        self.criterion = nn.BCEWithLogitsLoss(reduction="none")
+        self.criterion = nn.BCEWithLogitsLoss(pos_weight=torch.ones(1))
         self.val_metrics = MetricCollection(
             {"AUROC": BinaryAUROC(), "AUPRC": BinaryAveragePrecision()},
             prefix="validation/",
@@ -69,7 +73,9 @@ class TileClassifier(LightningModule):
         scaler = fit_scaler(train, data.batch_size, self.min_std)
         self.mean.copy_(torch.from_numpy(scaler.mean_))
         self.scale.copy_(torch.from_numpy(scaler.scale_))
-        self.class_weights = class_weights(train) if self.class_weighting else None
+        if self.class_weighting:
+            w_neg, w_pos = class_weights(train)
+            cast("Tensor", self.criterion.pos_weight).fill_(w_pos / w_neg)
 
     def _check_scaler(self) -> None:
         if self.mean.isnan().any() or self.scale.isnan().any():
@@ -89,10 +95,6 @@ class TileClassifier(LightningModule):
     def training_step(self, batch: Input) -> Tensor:
         inputs, targets, _ = batch
         loss = self.criterion(self(inputs), targets)
-        if self.class_weights is not None:
-            w_neg, w_pos = self.class_weights
-            loss = loss * torch.where(targets == 1, w_pos, w_neg)
-        loss = loss.mean()
         self.log(
             "train/loss", loss, batch_size=len(inputs), on_step=True, prog_bar=True
         )
@@ -101,7 +103,7 @@ class TileClassifier(LightningModule):
     def validation_step(self, batch: Input) -> None:
         inputs, targets, _ = batch
         logits = self(inputs)
-        loss = self.criterion(logits, targets).mean()
+        loss = self.criterion(logits, targets)
         self.log(
             "validation/loss",
             loss,
