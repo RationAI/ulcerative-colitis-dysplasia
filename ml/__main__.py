@@ -19,8 +19,10 @@ OmegaConf.register_new_resolver(
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
     # checkpoint: ??? in ml/predict.yaml cannot override ml.yaml's null, so a
-    # predict run without one would load minutes of data before failing
-    if config.mode == "predict" and config.checkpoint is None:
+    # predict run without one would die in lightning's checkpoint connector,
+    # with a message that says nothing about the config. Falsy, not just None,
+    # because a shell substitution (`$(cat ...)`) can also give an empty string
+    if config.mode == "predict" and not config.checkpoint:
         raise ValueError("predict needs a trained model: set checkpoint=<path or URI>")
     apply_mlflow_compat_patch()
     run_environment = environment()

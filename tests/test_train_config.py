@@ -2,6 +2,7 @@
 
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -225,11 +226,14 @@ def test_main_applies_the_mlflow_compat_patch_once(
     assert "env/torch" in capfd.readouterr().out  # printed for the job log
 
 
+@pytest.mark.parametrize("checkpoint", [None, ""])  # missing, or empty `$(cat ...)`
 def test_predict_without_a_checkpoint_stops_before_loading_data(
-    tmp_path: Path,
+    tmp_path: Path, checkpoint: str | None
 ) -> None:
     overrides = _smoke_overrides(tmp_path, max_epochs=1)
     overrides[0] = "+experiment=ml/predict/linear"  # and no checkpoint=
+    if checkpoint is not None:
+        overrides.append(f"checkpoint={checkpoint}")
     result = subprocess.run(
         [sys.executable, "-m", "ml", *overrides],
         cwd=tmp_path,
@@ -246,3 +250,47 @@ def test_predict_without_a_checkpoint_stops_before_loading_data(
     assert result.returncode != 0
     assert "predict needs a trained model: set checkpoint=" in result.stderr
     assert not (tmp_path / "hf").exists()  # the dataset cache was never built
+
+
+def test_reverting_the_falsy_checkpoint_check_to_is_none_is_caught(
+    tmp_path: Path,
+) -> None:
+    """The test above only guards empty strings if the check stays falsy.
+
+    Runs ``python -m ml`` on a scratch copy of the package whose guard is
+    mutated back to ``config.checkpoint is None``: an empty ``checkpoint=```
+    must then get past the guard (that is the failure the first plumbing job
+    died on), which is exactly what the test above fails on. Catches the
+    mutation.
+    """
+    shutil.copytree(REPO / "ml", tmp_path / "ml")
+    (tmp_path / "configs").symlink_to(REPO / "configs", target_is_directory=True)
+    source = (REPO / "ml" / "__main__.py").read_text(encoding="utf-8")
+    mutated = source.replace(
+        'config.mode == "predict" and not config.checkpoint',
+        'config.mode == "predict" and config.checkpoint is None',
+    )
+    assert mutated != source, "the mutation did not apply"
+    (tmp_path / "ml" / "__main__.py").write_text(mutated, encoding="utf-8")
+
+    overrides = _smoke_overrides(tmp_path, max_epochs=1)
+    overrides[0] = "+experiment=ml/predict/linear"
+    overrides.append("checkpoint=")
+    result = subprocess.run(
+        [sys.executable, "-m", "ml", *overrides],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": os.environ.get("HOME", str(tmp_path)),
+            "PYTHONPATH": str(tmp_path),
+            "MLFLOW_TRACKING_URI": f"sqlite:///{tmp_path / 'mlflow.db'}",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # the mutant lets the empty string through: the guard never fires and the
+    # run dies later in lightning's checkpoint connector instead (it parses
+    # the path before the datamodule setup, so no cache is built either way)
+    assert result.returncode != 0
+    assert "predict needs a trained model" not in result.stderr
