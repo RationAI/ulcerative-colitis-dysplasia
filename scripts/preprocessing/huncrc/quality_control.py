@@ -8,19 +8,12 @@ MLFLOW_USER = "519192@mail.muni.cz"
 MLFLOW_URI = "https://mlflow.rationai.cloud.e-infra.cz"
 MLFLOW_TOKEN = os.environ.get("MLFLOW_TRACKING_PASSWORD")
 
-#: 0 = all slides; set to e.g. 5 to smoke-test with a few slides.
-test_limit = 0
-
 if not MLFLOW_TOKEN:
     raise SystemExit("MLFLOW_TRACKING_PASSWORD is unset.")
 
-stage = "uv run python -m preprocessing.tissue_masks +dataset=huncrc/processed"
-if test_limit:
-    stage += f" max_slides={test_limit}"
-
 
 submit_job(
-    job_name="ulcerative-colitis-dysplasia-tissue-masks-huncrc",
+    job_name="ulcerative-colitis-dysplasia-quality-control-huncrc",
     username="borisim",
     image="cerit.io/rationai/base:3.0.0-cuda",
     public=False,
@@ -36,7 +29,7 @@ submit_job(
             f"export MLFLOW_TRACKING_PASSWORD='{MLFLOW_TOKEN}'; set -x"
         ),
         "uv sync --frozen",
-        stage,
+        "uv run python -m preprocessing.quality_control +dataset=huncrc/processed",
     ],
     storage=[storage.secure.DATA, storage.secure.PROJECTS],
 )
