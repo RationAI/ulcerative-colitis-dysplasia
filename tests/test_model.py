@@ -1,0 +1,322 @@
+"""Unit tests for ml.model -- synthetic split artifacts only."""
+
+from pathlib import Path
+from typing import Any, cast
+
+import numpy as np
+import pytest
+import torch
+from lightning import Callback, LightningModule, Trainer
+from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.preprocessing import StandardScaler
+from torch import nn
+
+from ml.data import DataModule
+from ml.data.datasets.embeddings import SlideEmbeddings, fit_scaler
+from ml.model import TileClassifier
+from ml.modeling.decode_head import EmbeddingClassifier
+from tests.test_data_module import DIM, _data_module, _slides, _write_split
+
+
+def _model(class_weighting: bool = True, hidden_dims: tuple[int, ...] = ()) -> Any:
+    torch.manual_seed(0)
+    return TileClassifier(
+        EmbeddingClassifier(DIM, hidden_dims=hidden_dims, dropout=0.0),
+        in_features=DIM,
+        lr=0.1,
+        weight_decay=0.05,  # not AdamW's default 0.01
+        class_weighting=class_weighting,
+        min_std=1e-8,
+    )
+
+
+def _trainer(
+    root: Path, max_epochs: int = 1, callbacks: list[Callback] | None = None
+) -> Trainer:
+    return Trainer(
+        accelerator="cpu",
+        max_epochs=max_epochs,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        num_sanity_val_steps=0,
+        default_root_dir=root,
+        callbacks=callbacks,
+    )
+
+
+def _fitted(tmp_path: Path, **split: Any) -> tuple[Any, DataModule]:
+    data = _data_module(_write_split(tmp_path / "train", **split), tmp_path / "hf")
+    model = _model()
+    _trainer(tmp_path).fit(model, datamodule=data)
+    return model, data
+
+
+def _train_embeddings(data: DataModule) -> np.ndarray:
+    return np.concatenate(
+        [np.asarray(d.tiles["embedding"][:]) for d in _slides(data.train).values()]
+    ).astype(np.float32)
+
+
+# w_pos / w_neg of the capped train of _write_split, w = n / (2 * n_class)
+POS_WEIGHT = torch.tensor([(17 / (2 * 6)) / (17 / (2 * 11))])
+
+
+# --- scaler and class weights -----------------------------------------------------
+
+
+def test_the_buffers_are_the_scaler_of_the_capped_train(tmp_path: Path) -> None:
+    model, data = _fitted(tmp_path)
+    train = cast("list[SlideEmbeddings]", data.train.datasets)
+    # the same call on the same capped datasets: equal bit for bit
+    scaler = fit_scaler(train, data.batch_size, 1e-8)
+    assert scaler.n_samples_seen_ == 17  # fold 1 is val; 3 negatives per slide
+    assert torch.equal(model.mean, torch.from_numpy(scaler.mean_).float())
+    assert torch.equal(model.scale, torch.from_numpy(scaler.scale_).float())
+    # and an independent fit on all capped training embeddings at once
+    expected = StandardScaler().fit(_train_embeddings(data))
+    np.testing.assert_allclose(model.mean, expected.mean_.astype(np.float32))
+    np.testing.assert_allclose(model.scale, expected.scale_.astype(np.float32))
+    # train 101, 102, 105, 106: 6 positives, 3 + 2 + 3 + 3 negatives
+    assert torch.equal(model.criterion.pos_weight, POS_WEIGHT)
+
+
+def test_without_class_weighting_pos_weight_stays_one(tmp_path: Path) -> None:
+    data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
+    model = _model(class_weighting=False)
+    _trainer(tmp_path).fit(model, datamodule=data)
+    assert torch.equal(model.criterion.pos_weight, torch.ones(1))
+
+
+def test_dead_dimension_is_not_scaled(tmp_path: Path) -> None:
+    model, _ = _fitted(tmp_path, dead=True)
+    assert model.scale[-1] == 1.0 and (model.scale[:-1] != 1.0).all()
+
+
+def test_the_scaler_does_not_see_validation(tmp_path: Path) -> None:
+    base, _ = _fitted(tmp_path / "a")
+    other, _ = _fitted(tmp_path / "b", shift={"103": 50.0, "104": -50.0})
+    assert torch.equal(base.mean, other.mean)
+    assert torch.equal(base.scale, other.scale)
+
+
+def test_forward_standardises_with_the_buffers(tmp_path: Path) -> None:
+    model, data = _fitted(tmp_path)
+    model.eval()
+    x = torch.randn(5, DIM) * 2 + 3
+    with torch.no_grad():
+        out = model(x)
+        assert torch.equal(out, model.decode_head((x - model.mean) / model.scale))
+        expected = StandardScaler().fit(_train_embeddings(data)).transform(x.numpy())
+        scaled = torch.from_numpy(expected).float()
+        torch.testing.assert_close(out, model.decode_head(scaled))
+
+
+def test_the_buffers_follow_the_model_device() -> None:
+    model = _model().to("meta")
+    assert model.mean.device.type == model.scale.device.type == "meta"
+
+
+@pytest.mark.parametrize("class_weighting", [True, False])
+def test_the_checkpoint_holds_the_scaler_and_pos_weight(class_weighting: bool) -> None:
+    model = _model(class_weighting, hidden_dims=(3,))
+    head = {f"decode_head.{k}" for k in model.decode_head.state_dict()}
+    assert set(model.state_dict()) == {
+        "mean",
+        "scale",
+        "criterion.pos_weight",
+        *head,
+    }
+
+
+# --- checkpoint ---------------------------------------------------------------------
+
+
+def _checkpoint(tmp_path: Path) -> tuple[Any, Path, str]:
+    uri = _write_split(tmp_path / "train", excluded=True)
+    data = _data_module(uri, tmp_path / "hf")
+    model = _model()
+    trainer = _trainer(tmp_path)
+    trainer.fit(model, datamodule=data)
+    trainer.save_checkpoint(tmp_path / "last.ckpt")
+    return model, tmp_path / "last.ckpt", uri
+
+
+def test_validate_takes_the_scaler_from_the_checkpoint(tmp_path: Path) -> None:
+    fitted, ckpt, uri = _checkpoint(tmp_path)
+    restored = _model()
+    assert restored.mean.isnan().all()
+    data = _data_module(uri, tmp_path / "hf")
+    trainer = _trainer(tmp_path)
+    trainer.validate(restored, datamodule=data, ckpt_path=ckpt)
+    assert torch.equal(restored.mean, fitted.mean)
+    assert torch.equal(restored.scale, fitted.scale)
+    # the validation loss is weighted like the training loss it is compared to
+    assert torch.equal(restored.criterion.pos_weight, POS_WEIGHT)
+    # the logged metrics are those of the fitted model on the val fold
+    fitted.eval()
+    with torch.no_grad():
+        batches = list(data.val_dataloader())
+        score = torch.cat([fitted(b[0]).sigmoid() for b in batches]).squeeze(1)
+    label = torch.cat([b[1] for b in batches]).squeeze(1)
+    metrics = trainer.callback_metrics
+    assert set(metrics) == {"validation/loss", "validation/AUROC", "validation/AUPRC"}
+    np.testing.assert_allclose(
+        float(metrics["validation/AUPRC"]),
+        average_precision_score(label.numpy(), score.numpy()),
+        rtol=1e-6,
+    )
+    np.testing.assert_allclose(
+        float(metrics["validation/AUROC"]),
+        roc_auc_score(label.numpy(), score.numpy()),
+        rtol=1e-6,
+    )
+
+
+def test_predict_takes_the_scaler_from_the_checkpoint(tmp_path: Path) -> None:
+    fitted, ckpt, uri = _checkpoint(tmp_path)
+    data = _data_module(uri, tmp_path / "hf")
+    out = _trainer(tmp_path).predict(_model(), datamodule=data, ckpt_path=ckpt)
+    assert out is not None and len(out) == 4  # one list of outputs per slide
+    raw = torch.cat([b[0] for dl in data.predict_dataloader() for b in dl])
+    fitted.eval()
+    with torch.no_grad():
+        logits = fitted.decode_head((raw - fitted.mean) / fitted.scale)
+    predicted = torch.cat([p for slide in out for p in cast("list[Any]", slide)])
+    assert predicted.shape == (len(raw),)
+    torch.testing.assert_close(predicted, logits.sigmoid().squeeze(1))
+
+
+def test_a_resumed_fit_keeps_the_pos_weight(tmp_path: Path) -> None:
+    fitted, ckpt, uri = _checkpoint(tmp_path)
+    resumed = _model()
+    data = _data_module(uri, tmp_path / "hf")
+    _trainer(tmp_path, max_epochs=2).fit(resumed, datamodule=data, ckpt_path=ckpt)
+    assert torch.equal(fitted.criterion.pos_weight, POS_WEIGHT)
+    assert torch.equal(resumed.criterion.pos_weight, POS_WEIGHT)
+    assert torch.equal(resumed.mean, fitted.mean)
+
+
+@pytest.mark.parametrize("stage", ["validate", "predict"])
+def test_without_a_scaler_validate_and_predict_fail(tmp_path: Path, stage: str) -> None:
+    data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
+    with pytest.raises(RuntimeError, match="no scaler"):
+        getattr(_trainer(tmp_path), stage)(_model(), datamodule=data)
+
+
+# --- validation metrics per epoch ---------------------------------------------------
+
+
+class ValRecorder(Callback):
+    """Per epoch: what was logged for validation, and the model's own val logits."""
+
+    def __init__(self) -> None:
+        self.epochs: list[tuple[dict[str, float], torch.Tensor, torch.Tensor]] = []
+
+    def on_train_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        # validation of this epoch has run; the weights have not changed since
+        data = cast("DataModule", trainer.datamodule)  # type: ignore[attr-defined]
+        pl_module.eval()
+        with torch.no_grad():
+            batches = list(data.val_dataloader())
+            logits = torch.cat([pl_module(b[0]) for b in batches]).squeeze(1)
+        pl_module.train()
+        label = torch.cat([b[1] for b in batches]).squeeze(1)
+        logged = {
+            k: float(v)
+            for k, v in trainer.callback_metrics.items()
+            if k.startswith("validation/")
+        }
+        self.epochs.append((logged, logits, label))
+
+
+def _recorded(tmp_path: Path, max_epochs: int) -> tuple[Any, ValRecorder]:
+    data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
+    model, recorder = _model(), ValRecorder()
+    _trainer(tmp_path, max_epochs, [recorder]).fit(model, datamodule=data)
+    assert len(recorder.epochs) == max_epochs
+    return model, recorder
+
+
+def test_each_epoch_logs_the_auprc_of_its_own_scores(tmp_path: Path) -> None:
+    _, recorder = _recorded(tmp_path, max_epochs=3)
+    (_, first, _), *_, (_, last, _) = recorder.epochs
+    assert not torch.equal(first, last)  # the scores move between epochs
+    for logged, logits, label in recorder.epochs:
+        score = logits.sigmoid().numpy()
+        np.testing.assert_allclose(
+            logged["validation/AUPRC"],
+            average_precision_score(label.numpy(), score),
+            rtol=1e-6,
+        )
+        np.testing.assert_allclose(
+            logged["validation/AUROC"], roc_auc_score(label.numpy(), score), rtol=1e-6
+        )
+
+
+def test_the_validation_loss_is_weighted_like_training(tmp_path: Path) -> None:
+    model, recorder = _recorded(tmp_path, max_epochs=1)
+    assert torch.equal(model.criterion.pos_weight, POS_WEIGHT)
+    ((logged, logits, label),) = recorder.epochs
+    bce = nn.functional.binary_cross_entropy_with_logits(
+        logits, label, pos_weight=POS_WEIGHT
+    )
+    np.testing.assert_allclose(logged["validation/loss"], float(bce), rtol=1e-6)
+
+
+# --- steps ------------------------------------------------------------------------
+
+
+def _batch() -> tuple[torch.Tensor, torch.Tensor, Any]:
+    torch.manual_seed(1)
+    x = torch.randn(6, DIM)
+    y = torch.tensor([[1.0], [0.0], [0.0], [1.0], [0.0], [0.0]])
+    return x, y, {"slide": ["s"] * 6, "x": torch.arange(6), "y": torch.zeros(6)}
+
+
+def _unscaled(model: Any) -> Any:
+    model.mean.zero_()
+    model.scale.fill_(1.0)
+    model.log = lambda *_, **__: None  # no trainer attached
+    return model
+
+
+def test_the_loss_weighs_each_tile_by_its_class() -> None:
+    model = _unscaled(_model())
+    model.criterion.pos_weight.fill_(1.5 / 0.75)  # w_pos / w_neg
+    x, y, metadata = _batch()
+    bce = nn.functional.binary_cross_entropy_with_logits(
+        model.decode_head(x), y, reduction="none"
+    )
+    # the per-tile weighting by w_pos and w_neg, divided by the constant w_neg
+    weights = torch.where(y == 1, 1.5, 0.75)
+    torch.testing.assert_close(
+        model.training_step((x, y, metadata)), (bce * weights).mean() / 0.75
+    )
+
+
+def test_without_weights_the_loss_is_the_mean_bce() -> None:
+    model = _unscaled(_model(class_weighting=False))
+    x, y, metadata = _batch()
+    expected = nn.functional.binary_cross_entropy_with_logits(model.decode_head(x), y)
+    torch.testing.assert_close(model.training_step((x, y, metadata)), expected)
+
+
+def test_predict_step_gives_one_probability_per_tile() -> None:
+    model = _unscaled(_model()).eval()
+    x, _, metadata = _batch()
+    with torch.no_grad():
+        out = model.predict_step((x, metadata), 0)
+        assert out.shape == (6,)
+        torch.testing.assert_close(out, model(x).sigmoid().squeeze(1))
+
+
+def test_only_the_head_is_optimised() -> None:
+    model = _model(hidden_dims=(3,))
+    optimizer = model.configure_optimizers()
+    (group,) = optimizer.param_groups
+    assert {id(p) for p in group["params"]} == {
+        id(p) for p in model.decode_head.parameters()
+    }
+    assert (group["lr"], group["weight_decay"]) == (0.1, 0.05)

@@ -1,4 +1,15 @@
-"""Tile embeddings of one split, labelled by the rules in ``configs/labels/``."""
+"""Tile embeddings of one split, labelled by the rules in ``configs/labels/``.
+
+Tile order contract, for every consumer of the tile artifacts: the row order
+of a slide's tiles is not deterministic. mlkit's ``SlidesTilesLoader`` groups
+the tile table by slide with a multi-threaded ``group_by`` that does not keep
+row order, so a slide sharded over several parquet files can come back in a
+different order on every load. Every dataset therefore sorts each slide's
+tiles by ``(x, y)`` when it is built (``by_position``), and anything seeded or
+order-dependent reads that order. Prediction parquets are never paired with
+the tile table or with each other by row position, only joined on
+``(slide, x, y)``.
+"""
 
 from collections.abc import Iterable
 from pathlib import Path

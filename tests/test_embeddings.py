@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -15,6 +15,7 @@ from torch.utils.data import ConcatDataset, DataLoader
 
 from ml.data.datasets.embeddings import (
     SlideEmbeddings,
+    SlidePredictEmbeddings,
     TileEmbeddings,
     TileEmbeddingsPredict,
     cap_negatives,
@@ -253,10 +254,13 @@ def test_tile_order_does_not_depend_on_the_row_order(tmp_path: Path) -> None:
             "train", uri, CONFIG, 1, False, neg_cap=5, cap_seed=0, cache_dir=cache_dir
         )
         predict = TileEmbeddingsPredict("train", uri, None, cache_dir)
+        slides = cast(
+            "list[SlideEmbeddings | SlidePredictEmbeddings]",
+            [*capped.datasets, *predict.datasets],
+        )
         return [
             [(d.slide, x, y) for x, y in zip(d.tiles["x"], d.tiles["y"], strict=True)]
-            for ds in (capped, predict)
-            for d in ds.datasets
+            for d in slides
         ]
 
     rng = np.random.default_rng(0)

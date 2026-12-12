@@ -1,9 +1,9 @@
 name: Python Lint (RationAI Standard)
 on:
   push:
-    branches: ["master"]
+    branches: ["master", "diploma-thesis"]
   pull_request:
-    branches: ["master"]
+    branches: ["master", "diploma-thesis"]
   workflow_dispatch:
 
 jobs:

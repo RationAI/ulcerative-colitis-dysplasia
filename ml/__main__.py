@@ -6,8 +6,8 @@ from omegaconf import DictConfig, OmegaConf
 from rationai.mlkit import Trainer, autolog
 from rationai.mlkit.lightning.loggers import MLFlowLogger
 
-from ml.data import DataModule
-from ml.meta_arch import MetaArch
+from ml._mlflow_compat import apply_mlflow_compat_patch
+from ml.environment import environment
 
 
 OmegaConf.register_new_resolver(
@@ -15,17 +15,24 @@ OmegaConf.register_new_resolver(
 )
 
 
-@hydra.main(config_path="../configs", config_name="project_name", version_base=None)
+@hydra.main(config_path="../configs", config_name="ml", version_base=None)
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
+    # checkpoint: ??? in ml/predict.yaml cannot override ml.yaml's null, so a
+    # predict run without one would load minutes of data before failing
+    if config.mode == "predict" and config.checkpoint is None:
+        raise ValueError("predict needs a trained model: set checkpoint=<path or URI>")
+    apply_mlflow_compat_patch()
+    run_environment = environment()
+    print(run_environment)  # in the job log before training
+    logger.log_hyperparams(run_environment)
     seed_everything(config.seed, workers=True)
 
     data = hydra.utils.instantiate(
         config.data,
         _recursive_=False,  # to avoid instantiating all the datasets
-        _target_=DataModule,
     )
-    model = hydra.utils.instantiate(config.model, _target_=MetaArch)
+    model = hydra.utils.instantiate(config.model)
 
     trainer = hydra.utils.instantiate(config.trainer, _target_=Trainer, logger=logger)
     getattr(trainer, config.mode)(model, datamodule=data, ckpt_path=config.checkpoint)

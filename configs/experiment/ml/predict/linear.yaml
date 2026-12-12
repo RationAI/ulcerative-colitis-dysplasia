@@ -1,0 +1,16 @@
+# @package _global_
+# Tile predictions of a trained linear model, one parquet per slide:
+#   python -m ml +experiment=ml/predict/linear checkpoint=<ckpt>
+#   data.train.val_fold=<fold of the model> data.train.cache_dir=<dir>
+#   data.num_workers=<n> [data/predict=test_preliminary]
+# The default predicts the slides of val_fold (out-of-fold).
+defaults:
+  - /experiment/ml/train/linear
+  - /ml/predict
+  - _self_
+
+metadata:
+  run_name: "HunCRC ${metadata.hyperparams.head} predict fold ${data.train.val_fold}"
+  description: >-
+    Tile predictions of the HunCRC ${metadata.hyperparams.head} classifier of
+    validation fold ${data.train.val_fold}.

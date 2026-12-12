@@ -1,21 +1,18 @@
 """Unit tests for ml.data.data_module -- synthetic split artifacts only."""
 
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-import torch
 from hydra import compose, initialize_config_dir
 from hydra.errors import InstantiationException
 from hydra.utils import instantiate
-from lightning import LightningModule, Trainer
+from lightning import LightningDataModule
 from omegaconf import DictConfig, OmegaConf
 from omegaconf.errors import InterpolationToMissingValueError, MissingMandatoryValue
-from sklearn.preprocessing import StandardScaler
-from torch import Tensor, nn
 from torch.utils.data import DataLoader, RandomSampler, SequentialSampler
 
 from ml.data import DataModule
@@ -25,8 +22,11 @@ from ml.data.datasets.embeddings import (
     TileEmbeddings,
     TileEmbeddingsPredict,
 )
-from ml.typing import Input, PredictInput
 from tests.test_embeddings import CLASSES, CONFIG
+
+
+if TYPE_CHECKING:
+    from ml.typing import PredictInput
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -126,7 +126,9 @@ def _data_module(
         f"data.train.cache_dir={cache}",
     )
     # as ml/__main__.py does
-    return instantiate(config.data, _recursive_=False, _target_=DataModule)
+    data = instantiate(config.data, _recursive_=False)
+    assert isinstance(data, DataModule)
+    return data
 
 
 def _slides(dataset: Any) -> dict[str, SlideEmbeddings]:
@@ -258,68 +260,17 @@ def test_hf_cache_goes_to_cache_dir(tmp_path: Path, monkeypatch: Any) -> None:
     assert not default.exists()
 
 
-# --- scaler and class weights -----------------------------------------------------
+# --- loaders and state ------------------------------------------------------------
 
 
-def _train_embeddings(data: DataModule) -> np.ndarray:
-    return np.concatenate(
-        [np.asarray(d.tiles["embedding"][:]) for d in _slides(data.train).values()]
-    ).astype(np.float32)
-
-
-def test_scaler_and_weights_come_from_capped_train(tmp_path: Path) -> None:
+def test_the_data_module_holds_no_state(tmp_path: Path) -> None:
+    # the scaler and the class weights belong to the model (tests/test_model.py)
     data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
     data.setup("fit")
-    assert data.mean is not None and data.scale is not None
-    expected = StandardScaler().fit(_train_embeddings(data))
-    np.testing.assert_allclose(data.mean, expected.mean_.astype(np.float32))
-    np.testing.assert_allclose(data.scale, expected.scale_.astype(np.float32))
-    # fold 1 is val; train 101, 102, 105, 106: 6 positives, 3 + 2 + 3 + 3 negatives
-    assert data.class_weights == (17 / (2 * 11), 17 / (2 * 6))
-
-
-def test_dead_dimension_is_not_scaled(tmp_path: Path) -> None:
-    assert _config().data.min_std == 1e-8
-    data = _data_module(_write_split(tmp_path / "train", dead=True), tmp_path / "hf")
-    data.setup("fit")
-    assert data.scale is not None
-    assert data.scale[-1] == 1.0 and (data.scale[:-1] != 1.0).all()
-
-
-def test_scaler_does_not_see_validation(tmp_path: Path) -> None:
-    base = _data_module(_write_split(tmp_path / "a"), tmp_path / "hf")
-    moved = _write_split(tmp_path / "b", shift={"103": 50.0, "104": -50.0})
-    other = _data_module(moved, tmp_path / "hf")
-    base.setup("fit")
-    other.setup("fit")
-    assert torch.equal(base.mean, other.mean)  # type: ignore[arg-type]
-    assert torch.equal(base.scale, other.scale)  # type: ignore[arg-type]
-
-
-def _batch(data: DataModule) -> Input:
-    return next(iter(data.val_dataloader()))
-
-
-def test_batches_are_standardised_with_the_train_scaler(tmp_path: Path) -> None:
-    data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
-    data.setup("fit")
-    expected = StandardScaler().fit(_train_embeddings(data))
-    embedding, label, metadata = _batch(data)
-    out, out_label, out_metadata = data.on_after_batch_transfer(
-        (embedding, label, metadata), 0
-    )
-    np.testing.assert_allclose(
-        out.numpy(), expected.transform(embedding.numpy()), rtol=1e-5, atol=1e-6
-    )
-    assert out_label is label and out_metadata is metadata
-
-
-def test_scaler_follows_the_batch_device(tmp_path: Path) -> None:
-    data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
-    data.setup("fit")
-    embedding, label, metadata = _batch(data)
-    out, _, _ = data.on_after_batch_transfer((embedding.to("meta"), label, metadata), 0)
-    assert out.device.type == "meta"
+    assert data.state_dict() == {}
+    for hook in ("on_after_batch_transfer", "state_dict", "load_state_dict"):
+        assert getattr(DataModule, hook) is getattr(LightningDataModule, hook)
+    assert not {"mean", "scale", "class_weights", "min_std"} & set(vars(data))
 
 
 def test_loaders(tmp_path: Path) -> None:
@@ -330,68 +281,7 @@ def test_loaders(tmp_path: Path) -> None:
     assert isinstance(val.sampler, SequentialSampler) and not val.drop_last  # type: ignore[attr-defined]
 
 
-# --- fit, checkpoint, validate ----------------------------------------------------
-
-
-class Probe(LightningModule):
-    """A linear head that records what it validates on."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.head = nn.Linear(DIM, 1)
-        self.validated: list[Tensor] = []
-        self.predicted: list[Tensor] = []
-
-    def training_step(self, batch: Input, batch_idx: int) -> Tensor:
-        embedding, label, _ = batch
-        return nn.functional.binary_cross_entropy_with_logits(
-            self.head(embedding), label
-        )
-
-    def validation_step(self, batch: Input, batch_idx: int) -> None:
-        self.validated.append(batch[0])
-
-    def predict_step(
-        self, batch: PredictInput, batch_idx: int, dataloader_idx: int = 0
-    ) -> Tensor:
-        # one loader per slide: Lightning requires dataloader_idx here
-        self.predicted.append(batch[0])
-        return self.head(batch[0])
-
-    def configure_optimizers(self) -> torch.optim.Optimizer:
-        return torch.optim.SGD(self.parameters(), lr=0.1)
-
-
-def _trainer(root: Path) -> Trainer:
-    return Trainer(
-        accelerator="cpu",
-        max_epochs=1,
-        logger=False,
-        enable_checkpointing=False,
-        enable_progress_bar=False,
-        enable_model_summary=False,
-        default_root_dir=root,
-    )
-
-
-def test_validate_takes_the_scaler_from_the_checkpoint(tmp_path: Path) -> None:
-    uri = _write_split(tmp_path / "train")
-    fitted = _data_module(uri, tmp_path / "hf")
-    trainer = _trainer(tmp_path)
-    trainer.fit(Probe(), datamodule=fitted)
-    trainer.save_checkpoint(tmp_path / "last.ckpt")
-
-    restored = _data_module(uri, tmp_path / "hf")
-    probe = Probe()
-    _trainer(tmp_path).validate(
-        probe, datamodule=restored, ckpt_path=tmp_path / "last.ckpt"
-    )
-    assert torch.equal(restored.mean, fitted.mean)  # type: ignore[arg-type]
-    assert torch.equal(restored.scale, fitted.scale)  # type: ignore[arg-type]
-    assert restored.class_weights == fitted.class_weights
-    validated = torch.cat(probe.validated)
-    raw = torch.cat([b[0] for b in restored.val_dataloader()])
-    assert torch.allclose(validated, (raw - fitted.mean) / fitted.scale)  # type: ignore[operator]
+# --- validate ---------------------------------------------------------------------
 
 
 def test_validate_builds_the_uncapped_val_fold(tmp_path: Path) -> None:
@@ -401,12 +291,6 @@ def test_validate_builds_the_uncapped_val_fold(tmp_path: Path) -> None:
     assert set(val) == {n for n, (fold, _, _) in SLIDES.items() if fold == 1}
     for name, d in val.items():
         assert _counts(d) == SLIDES[name][1:]
-
-
-def test_validate_without_a_scaler_fails(tmp_path: Path) -> None:
-    data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
-    with pytest.raises(RuntimeError, match="no scaler"):
-        _trainer(tmp_path).validate(Probe(), datamodule=data)
 
 
 # --- prediction -------------------------------------------------------------------
@@ -490,28 +374,8 @@ def test_one_predict_loader_per_slide(tmp_path: Path) -> None:
     # read without workers: forking a multi-threaded test process can deadlock
     batch: PredictInput = next(iter(DataLoader(loaders[0].dataset, batch_size=4)))
     embedding, metadata = batch
-    out, out_metadata = data.on_after_batch_transfer(batch, 0)
-    assert torch.allclose(out, (embedding - data.mean) / data.scale)  # type: ignore[operator]
-    assert out_metadata is metadata
+    assert embedding.shape == (4, DIM)
     assert set(metadata) == {"slide", "x", "y"}
-
-
-def test_predict_takes_the_scaler_from_the_checkpoint(tmp_path: Path) -> None:
-    uri = _write_split(tmp_path / "train", excluded=True)
-    fitted = _data_module(uri, tmp_path / "hf")
-    trainer = _trainer(tmp_path)
-    trainer.fit(Probe(), datamodule=fitted)
-    trainer.save_checkpoint(tmp_path / "last.ckpt")
-
-    restored = _data_module(uri, tmp_path / "hf")
-    probe = Probe()
-    out = _trainer(tmp_path).predict(
-        probe, datamodule=restored, ckpt_path=tmp_path / "last.ckpt"
-    )
-    assert out is not None and len(out) == 4  # one list of outputs per slide
-    raw = torch.cat([b[0] for dl in restored.predict_dataloader() for b in dl])
-    expected = (raw - fitted.mean) / fitted.scale  # type: ignore[operator]
-    assert torch.allclose(torch.cat(probe.predicted), expected)
 
 
 # --- loader safety ----------------------------------------------------------------
@@ -584,8 +448,10 @@ def test_no_training_config_names_test_final() -> None:
     # the dataset config of #13 lists test_final; our configs must not use it
     files = [
         *(REPO / "configs/data").rglob("*.yaml"),
+        *(REPO / "configs/ml").rglob("*.yaml"),
+        *(REPO / "configs/experiment/ml").rglob("*.yaml"),
         REPO / "configs/labels/huncrc.yaml",
     ]
-    assert len(files) >= 4
+    assert len(files) >= 9
     for f in files:  # comments may name it; to_yaml drops them
         assert "test_final" not in OmegaConf.to_yaml(OmegaConf.load(f)), f

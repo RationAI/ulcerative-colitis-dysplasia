@@ -308,6 +308,7 @@ def test_huncrc_config_instantiates() -> None:
     assert config.negative.min_dist_to_lesion_um == 500
     assert list(config.exclude.slides) == ["043", "135", "140"]
     assert list(config.negative.classes) == ["normal", "inflammation"]
+    assert config.negative.categories is not None
     assert list(config.negative.categories) == ["negative", "non_neoplastic_lesion"]
     assert list(config.exclude.polyp_types) == [
         "sessile_serrated",

@@ -1,0 +1,18 @@
+# A linear probe on the standardised embedding.
+_target_: ml.model.TileClassifier
+decode_head:
+  _target_: ml.modeling.decode_head.EmbeddingClassifier
+  in_features: ${..in_features}
+  hidden_dims: []
+  dropout: 0.5
+in_features: ??? # embedding size of the experiment's embedding model
+lr: 1.0e-4
+weight_decay: 0.01
+# Per-tile weighted BCE, both classes weigh the same, as the HunCRCHead
+# protocol (C/E of A-E); model.class_weighting=false gives the unweighted B/D.
+class_weighting: true
+# A dimension whose training std is below this is not scaled: sklearn would
+# divide a dead dimension (std ~1e-9) by almost zero and make it the largest
+# feature. Safeguard only: on 20 train slides of the old prov-gigapath
+# embeddings the smallest std was 0.056.
+min_std: 1.0e-8

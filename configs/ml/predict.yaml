@@ -1,0 +1,10 @@
+# @package _global_
+
+mode: predict
+checkpoint: ??? # the run's best checkpoint (validation AUPRC)
+
+trainer:
+  callbacks:
+    predictions:
+      _target_: ml.callbacks.TilePredictions
+      artifact_path: predictions
