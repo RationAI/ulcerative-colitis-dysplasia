@@ -26,6 +26,7 @@ import hydra
 import mlflow.artifacts
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import ray
 from omegaconf import DictConfig
 from rationai import AsyncClient  # type: ignore[attr-defined]
@@ -35,18 +36,33 @@ from ratiopath.tiling.read_slide_tiles import read_slide_tiles
 from ray.data.expressions import col
 
 
+def to_float32(batch: pa.Table) -> pa.Table:
+    """Cast the embedding column list<double> -> list<float32>."""
+    i = batch.schema.get_field_index("embedding")
+    return batch.set_column(
+        i, "embedding", pc.cast(batch["embedding"], pa.list_(pa.float32()))
+    )
+
+
 class EmbedTiles:
     def __init__(self, model: str, svc: str, concurrency: int) -> None:
         self.model = model
-        self.client = AsyncClient(
-            models_base_url=svc,
-            limits=httpx.Limits(
-                max_connections=concurrency, max_keepalive_connections=concurrency
-            ),
-            timeout=200,
-        )
+        self.svc = svc
+        self.concurrency = concurrency
+        #: Lazily created on first __call__: initializing AsyncClient in the
+        #: actor's synchronous __init__ risks event-loop binding issues.
+        self.client: AsyncClient | None = None
 
     async def __call__(self, row: dict[str, Any]) -> dict[str, Any]:
+        if self.client is None:
+            self.client = AsyncClient(
+                models_base_url=self.svc,
+                limits=httpx.Limits(
+                    max_connections=self.concurrency,
+                    max_keepalive_connections=self.concurrency,
+                ),
+                timeout=200,
+            )
         embedding = (
             (await self.client.models.embed_image(self.model, row["tile"]))
             .reshape(-1)
@@ -75,9 +91,12 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             ]
             tiles_enriched = tiles.join(slide_info, on="slide_id")
 
-            ds = ray.data.from_arrow(
+            ds: ray.data.Dataset = ray.data.from_arrow(
                 pa.Table.from_pandas(tiles_enriched, preserve_index=False)
-            ).repartition(target_num_rows_per_block=config.block_size)
+            )
+            #: repartition takes a block count, not rows-per-block.
+            num_blocks = max(1, -(-ds.count() // int(config.block_size)))
+            ds = ds.repartition(num_blocks)
             ds = ds.with_column(
                 "tile",
                 read_slide_tiles(  # pyright: ignore[reportCallIssue]
@@ -88,31 +107,35 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
                     col("tile_extent_y"),
                     col("level"),
                 ),
-                num_cpus=1,
-                memory=4 * 1024**3,
             )
             ds = ds.drop_columns(["path", "level", "tile_extent_x", "tile_extent_y"])
             ds = ds.map(
-                EmbedTiles,  # pyright: ignore[reportArgumentType]
+                EmbedTiles,  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
                 fn_constructor_args=(model, svc, int(config.concurrency)),
                 compute=ray.data.ActorPoolStrategy(
                     max_size=4,
                     max_tasks_in_flight_per_actor=max(int(config.concurrency) // 4, 1),
                 ),
-                max_concurrency=config.concurrency,
             )
+            #: .tolist() gives list<double>; the model returns float32, so cast
+            #: once before writing (halves file size and loaded dataset size).
+            ds = ds.map_batches(to_float32, batch_format="pyarrow")
 
             #: Same layout as the tiling / filter stages: {split}/slides/ +
             #: {split}/tiles/, one artifact per split.
             split_dir = Path(tmpdir) / name
-            ds.write_parquet(str(split_dir / "tiles"), min_rows_per_file=config.rows_per_file)
+            ds.write_parquet(
+                str(split_dir / "tiles"), min_rows_per_file=config.rows_per_file
+            )
             ray.data.from_pandas(slides).write_parquet(str(split_dir / "slides"))
 
             print(
                 f"  {name}: {len(tiles)} tiles -> {config.mlflow_artifact_path}/{name}",
                 flush=True,
             )
-            logger.log_artifacts(str(split_dir), f"{config.mlflow_artifact_path}/{name}")
+            logger.log_artifacts(
+                str(split_dir), f"{config.mlflow_artifact_path}/{name}"
+            )
 
 
 if __name__ == "__main__":
@@ -120,5 +143,5 @@ if __name__ == "__main__":
     ctx.enable_rich_progress_bars = True
     ctx.use_ray_tqdm = False
 
-    with ray.init(runtime_env={"excludes": [".git", ".venv"]}):
+    with ray.init(runtime_env={"excludes": [".git", ".venv"]}):  # type: ignore[call-arg]
         main()
