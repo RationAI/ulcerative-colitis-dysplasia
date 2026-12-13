@@ -1,141 +1,96 @@
 """Split dataset.csv into train / test_preliminary / test_final, stratified.
 
-Groups are cases (case_id; for HunCRC case_id == slide_id) and the
-stratification key is the highest dysplasia grade in the case
-(negative / LG / HG). The grade of a slide comes from its annotation JSON
-(dataset.csv annot_path column): HG if it carries the hg class, LG if it
-carries the lg class, negative otherwise -- same polygon matching rules as
-preprocessing/tiling.py.
+All inputs come from dataset.csv (written by the cohort readers): per-slide
+grade / n_polygons, and for HunCRC also category and stratum. The split
+never parses annotation JSONs or reads slide-level CSVs from the share.
 
-Two modes, selected by config.keep_test_sets:
-  * empty   -> the whole train/test split is (re)drawn, stratified
-  * filled  -> those test sets are kept verbatim (their groups are removed
-               from the pool) and only the folds inside train are redrawn
+Stratification uses config.stratify_column ("grade" for IKEM, "stratum" for
+HunCRC) and groups are cases (case_id; for HunCRC case_id == slide_id). The
+case label is the highest stratum among the case's slides (IKEM has several
+slides per case).
+
+The train/test draw is a two-step ratiopath.model_selection.train_test_split
+over the case table (train vs test, then test -> test_preliminary /
+test_final), the same pattern as the Nancy project. keep_test_sets mode
+(config.keep_test_sets non-empty) keeps those test sets verbatim and only
+redraws the folds inside train.
 
 Folds are StratifiedGroupKFold over the train cases, and every fold must
 contain HG in its validation part -- the run fails otherwise. A per-split /
-per-fold summary (slides, cases, grade counts, annotation cells) is logged
-as split_summary.csv.
+per-fold summary (slides, cases, grade/stratum/category counts, annotation
+cells) is logged as split_summary.csv.
 """
 
-import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import hydra
-import numpy as np
 import pandas as pd
 from mlflow.artifacts import download_artifacts
 from omegaconf import DictConfig
 from rationai.mlkit import autolog, with_cli_args
 from rationai.mlkit.lightning.loggers import MLFlowLogger
-from ratiopath.parsers import EMPAIAParser
+from ratiopath.model_selection import train_test_split
 from sklearn.model_selection import StratifiedGroupKFold
+
 
 GROUP_COLUMN = "case_id"
 GRADES = ("negative", "LG", "HG")
-GRADE_ORDER = {grade: rank for rank, grade in enumerate(GRADES)}
 SPLIT_NAMES = ("train", "test_preliminary", "test_final")
 
 
 def read_split_csv(uri: str) -> pd.DataFrame:
-    """Read a dataset/split CSV keeping zero-padded slide ids as strings.
-
-    pd.read_csv re-parses "001" -> 1 (int), which silently breaks every
-    join against the string stems (same bug family as the qc-index zfill in
-    preprocessing/tiling.py). zfill(3) repairs ids that were already
-    written without padding; it is a no-op for IBD (non-numeric stems).
-    """
-    df = pd.read_csv(download_artifacts(uri), dtype={"slide_id": str, "case_id": str})
-    for col in ("slide_id", "case_id"):
-        if col in df.columns:
-            df[col] = df[col].str.zfill(3)
-    return df
+    """Read a dataset/split CSV keeping zero-padded slide ids as strings."""
+    return pd.read_csv(download_artifacts(uri), dtype={"slide_id": str, "case_id": str})
 
 
-def slide_grade(
-    annot_path: str, lg_class: str, hg_class: str
-) -> tuple[str, int]:
-    """(grade, n_polygons) for one slide's annotation JSON.
-
-    HG > LG > negative, by which classes the JSON carries. Polygon
-    filtering matches tiling: empty and zero-area polygons do not count,
-    so the grade agrees with what tiling will label.
-    """
-    if annot_path == "NEGATIVE":
-        return "negative", 0
-
-    parser = EMPAIAParser(annot_path)
-    n_polygons = sum(
-        1 for item in parser.annotations["items"] if item["type"] == "polygon"
-    )
-
-    def present(cls: str) -> bool:
-        return any(
-            (not p.is_empty) and p.area > 0
-            for p in parser.get_polygons(name=rf"^{re.escape(cls)}$")
-        )
-
-    if present(hg_class):
-        return "HG", n_polygons
-    if present(lg_class):
-        return "LG", n_polygons
-    return "negative", n_polygons
-
-
-def add_grades(
-    dataset: pd.DataFrame, lg_class: str, hg_class: str
-) -> pd.DataFrame:
-    dataset = dataset.copy()
-    results = [slide_grade(p, lg_class, hg_class) for p in dataset["annot_path"]]
-    dataset["grade"] = [grade for grade, _ in results]
-    dataset["n_polygons"] = [count for _, count in results]
-    return dataset
-
-
-def group_grades(dataset: pd.DataFrame) -> pd.Series:
-    """Highest grade per case (max over the case's slides)."""
-    return dataset.groupby(GROUP_COLUMN)["grade"].agg(
-        lambda grades: max(grades, key=GRADE_ORDER.get)
+def case_labels(dataset: pd.DataFrame, column: str, order: list[str]) -> pd.Series:
+    """Highest stratum per case (max over the case's slides, ranked by order)."""
+    rank = {stratum: i for i, stratum in enumerate(order)}
+    return dataset.groupby(GROUP_COLUMN)[column].agg(
+        lambda values: max(values, key=rank.__getitem__)
     )
 
 
 def stratified_group_split(
-    dataset: pd.DataFrame, ratios: dict[str, float], random_state: int
+    dataset: pd.DataFrame,
+    column: str,
+    order: list[str],
+    ratios: dict[str, float],
+    random_state: int,
 ) -> dict[str, pd.DataFrame]:
     """Assign every case to train/test_preliminary/test_final.
 
-    Greedy and deterministic (seeded): cases are processed highest-grade
-    first so the scarce classes are placed first, and each case goes to the
-    split furthest below its proportional share of that grade. Ratios apply
-    to cases (groups), not rows.
+    Two-step ratiopath split over the case table (Nancy pattern): first
+    train vs test, then test into test_preliminary / test_final, both
+    stratified on the case label. Ratios apply to cases, not rows.
     """
-    grades = group_grades(dataset)
-    total = {grade: int((grades == grade).sum()) for grade in GRADES}
-    counts = {name: {grade: 0 for grade in GRADES} for name in ratios}
-    by_split: dict[str, list[str]] = {name: [] for name in ratios}
-    rng = np.random.default_rng(random_state)
+    labels = case_labels(dataset, column, order)
+    cases = labels.index.to_numpy()
+    labels_values = labels.to_numpy()
 
-    for grade in sorted(GRADES, key=GRADE_ORDER.get, reverse=True):
-        groups = sorted(grades[grades == grade].index.tolist())
-        for i in rng.permutation(len(groups)):
-            group = groups[i]
-            best = max(
-                ratios,
-                key=lambda name: ratios[name]
-                - counts[name][grade] / max(1, total[grade]),
-            )
-            by_split[best].append(group)
-            counts[best][grade] += 1
+    test_ratio = ratios["test_preliminary"] + ratios["test_final"]
+    train_cases, test_cases = train_test_split(
+        cases, test_size=test_ratio, random_state=random_state, stratify=labels_values
+    )
+    test_labels = pd.Series(labels_values, index=cases).loc[test_cases].to_numpy()
+    prelim_cases, final_cases = train_test_split(
+        test_cases,
+        test_size=ratios["test_final"] / test_ratio,
+        random_state=random_state,
+        stratify=test_labels,
+    )
 
     return {
-        name: dataset[dataset[GROUP_COLUMN].isin(groups)]
-        for name, groups in by_split.items()
+        "train": dataset[dataset[GROUP_COLUMN].isin(train_cases)],
+        "test_preliminary": dataset[dataset[GROUP_COLUMN].isin(prelim_cases)],
+        "test_final": dataset[dataset[GROUP_COLUMN].isin(final_cases)],
     }
 
 
 def add_folds(
-    train: pd.DataFrame, n_folds: int, random_state: int
+    train: pd.DataFrame, column: str, n_folds: int, random_state: int
 ) -> pd.DataFrame:
     train = train.copy()
     splitter = StratifiedGroupKFold(
@@ -144,7 +99,7 @@ def add_folds(
 
     train["fold"] = -1
     for fold, (_, val_idx) in enumerate(
-        splitter.split(train, train["grade"], train[GROUP_COLUMN])
+        splitter.split(train, train[column], train[GROUP_COLUMN])
     ):
         train.loc[train.iloc[val_idx].index, "fold"] = fold
 
@@ -155,12 +110,13 @@ def add_folds(
     return train
 
 
-def load_kept(
-    kept_uris: DictConfig, dataset: pd.DataFrame
-) -> dict[str, pd.DataFrame]:
-    """Read the kept test sets verbatim, topping up columns the new
-    dataset.csv carries but they predate (e.g. annot_path, grade)."""
-    kept = {}
+def load_kept(kept_uris: DictConfig, dataset: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Read the kept test sets verbatim, topping up newer columns.
+
+    Columns the new dataset.csv carries but the kept sets predate
+    (e.g. grade, stratum) are filled in from it.
+    """
+    kept: dict[str, pd.DataFrame] = {}
     for name, uri in kept_uris.items():
         df = read_split_csv(str(uri))
         missing = [c for c in dataset.columns if c not in df.columns]
@@ -168,13 +124,13 @@ def load_kept(
             extra = dataset.set_index("slide_id").loc[df["slide_id"].values, missing]
             extra.index = df.index
             df[missing] = extra.values
-        kept[name] = df
+        kept[str(name)] = df
     return kept
 
 
-def summarize(df: pd.DataFrame, categories: bool) -> dict:
+def summarize(df: pd.DataFrame) -> dict[str, Any]:
     grade_counts = df["grade"].value_counts().reindex(GRADES, fill_value=0)
-    row = {
+    row: dict[str, Any] = {
         "slides": len(df),
         "cases": df[GROUP_COLUMN].nunique(),
         "negative": int(grade_counts["negative"]),
@@ -182,30 +138,19 @@ def summarize(df: pd.DataFrame, categories: bool) -> dict:
         "HG": int(grade_counts["HG"]),
         "annot_cells": int(df["n_polygons"].sum()) if "n_polygons" in df else 0,
     }
-    if categories and "category" in df.columns:
-        cats = df["category"].value_counts(dropna=False)
-        row["categories"] = ", ".join(f"{k}={v}" for k, v in cats.items())
+    for column in ("stratum", "category"):
+        if column in df.columns:
+            counts = df[column].value_counts(dropna=False)
+            row[f"{column}_counts"] = ", ".join(f"{k}={v}" for k, v in counts.items())
     return row
 
 
 def main_split(
     config: DictConfig,
-) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
-    """Run the split; returns (outputs, dataset with grade/category)."""
+) -> dict[str, pd.DataFrame]:
+    """Run the split; returns the output split dataframes."""
     dataset = read_split_csv(config.dataset.mlflow_uris.dataset)
-    dataset = add_grades(dataset, config.lg_class, config.hg_class)
-
-    categories = bool(config.slide_categories_csv)
-    if categories:
-        cats = pd.read_csv(config.slide_categories_csv, dtype=str)
-        slide_col = next(
-            (c for c in cats.columns if str(c).lower() in ("slideid", "slide_id")),
-            cats.columns[0],
-        )
-        cats[slide_col] = cats[slide_col].str.zfill(3)
-        dataset["category"] = dataset["slide_id"].map(
-            cats.set_index(slide_col)["CATEGORY"]
-        )
+    column = config.stratify_column
 
     if len(config.keep_test_sets):
         kept = load_kept(config.keep_test_sets, dataset)
@@ -213,26 +158,26 @@ def main_split(
             kept["test_final"][GROUP_COLUMN]
         )
         pool = dataset[~dataset[GROUP_COLUMN].isin(kept_groups)]
-        train = add_folds(pool, config.n_folds, config.random_state)
-        outputs = {"train": train, **kept}
-    else:
-        ratios = {name: float(config.ratios[name]) for name in SPLIT_NAMES}
-        splits = stratified_group_split(dataset, ratios, config.random_state)
-        train = add_folds(splits["train"], config.n_folds, config.random_state)
-        outputs = {
-            "train": train,
-            "test_preliminary": splits["test_preliminary"],
-            "test_final": splits["test_final"],
-        }
+        train = add_folds(pool, column, config.n_folds, config.random_state)
+        return {"train": train, **kept}
 
-    return outputs, dataset
+    ratios = {name: float(config.ratios[name]) for name in SPLIT_NAMES}
+    splits = stratified_group_split(
+        dataset, column, list(config.stratify_order), ratios, config.random_state
+    )
+    train = add_folds(splits["train"], column, config.n_folds, config.random_state)
+    return {
+        "train": train,
+        "test_preliminary": splits["test_preliminary"],
+        "test_final": splits["test_final"],
+    }
 
 
-def build_summary(outputs: dict[str, pd.DataFrame], n_folds: int, categories: bool) -> pd.DataFrame:
-    rows = {name: summarize(df, categories) for name, df in outputs.items()}
+def build_summary(outputs: dict[str, pd.DataFrame], n_folds: int) -> pd.DataFrame:
+    rows = {name: summarize(df) for name, df in outputs.items()}
     for fold in range(n_folds):
         val = outputs["train"].loc[outputs["train"]["fold"] == fold]
-        rows[f"fold_{fold}_val"] = summarize(val, categories)
+        rows[f"fold_{fold}_val"] = summarize(val)
     return pd.DataFrame(rows).T
 
 
@@ -240,8 +185,8 @@ def build_summary(outputs: dict[str, pd.DataFrame], n_folds: int, categories: bo
 @hydra.main(config_path="../configs", config_name="preprocessing", version_base=None)
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
-    outputs, _ = main_split(config)
-    summary = build_summary(outputs, config.n_folds, bool(config.slide_categories_csv))
+    outputs = main_split(config)
+    summary = build_summary(outputs, config.n_folds)
 
     with TemporaryDirectory() as tmpdir:
         for name, df in outputs.items():

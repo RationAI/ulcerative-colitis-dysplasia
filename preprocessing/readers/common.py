@@ -5,6 +5,49 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pandas as pd
+from ratiopath.parsers import EMPAIAParser
+
+
+def slide_grade(annot_path: str, lg_class: str, hg_class: str) -> tuple[str, int]:
+    """(grade, n_polygons) for one slide's annotation JSON.
+
+    HG > LG > negative, by which classes the JSON carries. Polygon
+    filtering matches tiling: empty and zero-area polygons do not count,
+    so the grade agrees with what tiling will label.
+    """
+    if annot_path == "NEGATIVE":
+        return "negative", 0
+
+    parser = EMPAIAParser(annot_path)
+    n_polygons = sum(
+        1 for item in parser.annotations["items"] if item["type"] == "polygon"
+    )
+
+    def present(cls: str) -> bool:
+        return any(
+            (not p.is_empty) and p.area > 0
+            for p in parser.get_polygons(name=rf"^{re.escape(cls)}$")
+        )
+
+    if present(hg_class):
+        return "HG", n_polygons
+    if present(lg_class):
+        return "LG", n_polygons
+    return "negative", n_polygons
+
+
+def add_grades(dataset: pd.DataFrame, lg_class: str, hg_class: str) -> pd.DataFrame:
+    """Add per-slide `grade` and `n_polygons` columns from annotation JSONs.
+
+    Computed here (in the readers, at create_dataset time) so downstream
+    stages (split, tiling) just read the columns instead of re-parsing.
+    lg/hg come from the first two `target_groups` in each raw config.
+    """
+    dataset = dataset.copy()
+    results = [slide_grade(p, lg_class, hg_class) for p in dataset["annot_path"]]
+    dataset["grade"] = [grade for grade, _ in results]
+    dataset["n_polygons"] = [count for _, count in results]
+    return dataset
 
 
 def get_df(
