@@ -1,0 +1,5 @@
+# @package _global_
+
+#: Trained at 20x only (~0.5 mpp). One deployment serves both cohorts.
+model: prov-gigapath
+svc: http://rayservice-model-huncrc-serve-svc.rationai-jobs-ns.svc.cluster.local:8000
