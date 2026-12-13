@@ -1,5 +1,6 @@
 from kube_jobs import storage, submit_job
 
+
 #: IBD-44: prov-gigapath at 20x only (~0.5 mpp) -- one level.
 for mpp, model in (("mpp049", "prov-gigapath"),):
     submit_job(
