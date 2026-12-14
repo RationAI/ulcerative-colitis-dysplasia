@@ -42,9 +42,6 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             artifact_uri=config.dataset.mlflow_uris.dataset
         )
     )
-    if config.max_slides:
-        dataset = dataset.head(config.max_slides)
-
     #: Persistent on-disk output (not a temp dir), so masks survive the job
     #: and reruns can be inspected; also logged to MLflow once all are done.
     output_path = Path(config.output_dir)

@@ -7,8 +7,8 @@ import pandas as pd
 from mlflow.artifacts import download_artifacts
 from omegaconf import DictConfig
 from rationai.client import AsyncClient
-from rationai.mlkit import with_cli_args
-from rationai.mlkit.autolog import _log_config
+from rationai.mlkit import autolog, with_cli_args
+from rationai.mlkit.lightning.loggers import MLFlowLogger
 from rationai.types import SlideCheckConfig
 from tqdm.asyncio import tqdm
 
@@ -27,14 +27,29 @@ def append_error_log(output_path: Path, message: str) -> None:
         log_file.write(message)
 
 
-def completed_stems(output_path: Path) -> set[str]:
-    """Slide stems that already have masks on disk.
+def _slide_key(name: str) -> str:
+    """Normalise a slide name for comparison across the pipeline.
 
-    The QC service writes masks itself, nested as
-    output_path/<Check>/<mask_kind>/<slide>.tiff (e.g. Piqe/blur_score_per_pixel),
-    so any depth counts. A slide only gets there after check_slides succeeded.
+    The QC service reads qc_metrics.csv back without dtype, so numeric
+    HunCRC names lose their leading zeros ("002" -> 2) every time another
+    slide is merged in; normalising both sides handles that.
     """
-    return {f.stem for f in output_path.rglob("*.tiff")}
+    return name.lstrip("0") or "0" if name.isdigit() else name
+
+
+def completed_stems(output_path: Path) -> set[str]:
+    """Slide stems the QC service finished, normalised by _slide_key.
+
+    The service saves a slide's masks one check at a time (Residual ->
+    Folding -> Piqe), so a slide that failed partway can already have some
+    masks on disk. It writes the slide's row to qc_metrics.csv only after
+    all of its masks are saved, so that file is the reliable finished list.
+    """
+    metrics_path = output_path / "qc_metrics.csv"
+    if not metrics_path.exists():
+        return set()
+    names = pd.read_csv(metrics_path, dtype={"slide_name": str})["slide_name"]
+    return {_slide_key(name) for name in names}
 
 
 async def qc_main(
@@ -62,40 +77,29 @@ async def qc_main(
                     f"Failed to process {result.wsi_path}: {result.error}\n",
                 )
 
-        #: New per-slide csvs only — merge into the cumulative qc_metrics.csv
-        #: (which survives across reruns), then drop the per-slide files.
-        csvs = [f for f in output_path.glob("*.csv") if f.name != "qc_metrics.csv"]
-        frames = [pd.read_csv(f) for f in csvs]
-        metrics_path = output_path / "qc_metrics.csv"
-        if metrics_path.exists():
-            frames.append(pd.read_csv(metrics_path))
-        pd.concat(frames).to_csv(metrics_path, index=False)
-
-        for f in csvs:
-            f.unlink()
-
 
 @with_cli_args(["+preprocessing=qc"])
 @hydra.main(config_path="../configs", config_name="preprocessing", version_base=None)
-def main(config: DictConfig) -> None:
+@autolog
+def main(config: DictConfig, logger: MLFlowLogger) -> None:
     dataset = pd.read_csv(
         download_artifacts(artifact_uri=config.dataset.mlflow_uris.dataset)
     )
     all_slides = dataset["slide_path"].to_list()
-    slides = all_slides[: config.max_slides] if config.max_slides else all_slides
 
     output_path = Path(config.output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
-    #: Rerun-safe: slides already on disk are skipped, so failed slides can be
-    #: retried in a fresh job without redoing the whole cohort.
+    #: Rerun-safe: slides the QC service already finished (row in
+    #: qc_metrics.csv) are skipped, so failed slides can be retried in a
+    #: fresh job without redoing the whole cohort.
     done = completed_stems(output_path)
-    todo = [s for s in slides if Path(s).stem not in done]
+    todo = [s for s in all_slides if _slide_key(Path(s).stem) not in done]
 
     if todo:
         print(
             f"Processing {len(todo)} of {len(all_slides)} slides "
-            f"({len(done)} already on disk)."
+            f"({len(done)} already finished)."
         )
         asyncio.run(
             qc_main(
@@ -107,24 +111,22 @@ def main(config: DictConfig) -> None:
             )
         )
     else:
-        print("All requested slides already on disk; nothing to process.")
+        print("All requested slides already finished; nothing to process.")
 
     done = completed_stems(output_path)
-    missing = [s for s in all_slides if Path(s).stem not in done]
+    missing = [s for s in all_slides if _slide_key(Path(s).stem) not in done]
 
     if missing:
         print(
             f"QC incomplete: {len(missing)} of {len(all_slides)} slides still missing. "
-            "Rerun the job to process the rest — done slides are skipped and nothing "
-            "is logged to MLflow yet."
+            "Rerun the job to process the rest — done slides are skipped."
         )
+        #: Move the partial run out of the way (recoverable under "Deleted")
+        #: so only the complete rerun stays visible in MLflow.
+        logger.experiment.delete_run(logger.run_id)
         return
 
-    #: Every slide on disk — one MLflow run for the complete output. The
-    #: logger is instantiated only here (it starts the run lazily), so
-    #: partial runs leave no MLflow trace.
-    logger = hydra.utils.instantiate(config.logger)
-    _log_config(config, logger)
+    #: Every slide finished — log the complete output as one MLflow run.
     logger.log_artifacts(str(output_path), "qc_output")
 
 
