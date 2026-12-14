@@ -1,6 +1,7 @@
 # @package _global_
 
-output_dir: ${dataset.project_path}/quality_control
+#: Fresh location so master-rerun outputs don't mix with the legacy IBD ones.
+output_dir: ${dataset.project_path}/master_rerun/quality_control
 request_timeout: 18000
 max_concurrent: 5
 
