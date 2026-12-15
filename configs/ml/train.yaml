@@ -1,0 +1,13 @@
+# @package _global_
+
+mode: fit
+
+trainer:
+  max_epochs: 10 # fixed, as in the earlier runs A-E; no early stopping
+  callbacks:
+    checkpoint:
+      # the best epoch by validation AUPRC; on a tie the earlier epoch stays
+      _target_: lightning.pytorch.callbacks.ModelCheckpoint
+      monitor: validation/AUPRC
+      mode: max
+      save_top_k: 1

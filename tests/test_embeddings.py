@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -15,6 +15,7 @@ from torch.utils.data import ConcatDataset, DataLoader
 
 from ml.data.datasets.embeddings import (
     SlideEmbeddings,
+    SlidePredictEmbeddings,
     TileEmbeddings,
     TileEmbeddingsPredict,
     cap_negatives,
@@ -253,10 +254,13 @@ def test_tile_order_does_not_depend_on_the_row_order(tmp_path: Path) -> None:
             "train", uri, CONFIG, 1, False, neg_cap=5, cap_seed=0, cache_dir=cache_dir
         )
         predict = TileEmbeddingsPredict("train", uri, None, cache_dir)
+        slides = cast(
+            "list[SlideEmbeddings | SlidePredictEmbeddings]",
+            [*capped.datasets, *predict.datasets],
+        )
         return [
             [(d.slide, x, y) for x, y in zip(d.tiles["x"], d.tiles["y"], strict=True)]
-            for ds in (capped, predict)
-            for d in ds.datasets
+            for d in slides
         ]
 
     rng = np.random.default_rng(0)
@@ -268,7 +272,16 @@ def test_tile_order_does_not_depend_on_the_row_order(tmp_path: Path) -> None:
         assert tiles == sorted(tiles, key=lambda t: (t[1], t[2]))
 
 
-def test_test_final_is_refused_before_download(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "mlflow-artifacts:/x/test_final",
+        "/mnt/nowhere/test_final",  # a stable local path, the recommended procedure
+    ],
+)
+def test_test_final_is_refused_before_download(
+    uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def download(**_: Any) -> str:
         raise AssertionError("downloaded")
 
@@ -276,10 +289,12 @@ def test_test_final_is_refused_before_download(monkeypatch: pytest.MonkeyPatch) 
         "rationai.mlkit.data.datasets.slides_tiles_loader.download_artifacts",
         download,
     )
+    # the local path does not exist: had the guard not fired first, the
+    # loader would fail with FileNotFoundError, not PermissionError
     with pytest.raises(PermissionError):
         TileEmbeddings(
             "test_final",
-            "mlflow-artifacts:/x/test_final",
+            uri,
             CONFIG,
             val_fold=0,
             validation=True,

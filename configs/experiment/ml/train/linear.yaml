@@ -1,0 +1,38 @@
+# @package _global_
+# One validation fold of HunCRC: python -m ml +experiment=ml/train/linear
+#   data.train.val_fold=<0-4> data.train.cache_dir=<dir> data.num_workers=<n>
+defaults:
+  - /ml/train
+  - /ml/model@model: linear
+  - /data@data: huncrc_embeddings
+  - _self_
+
+seed: ${data.train.val_fold} # one fixed seed per fold, as in A-E
+
+data:
+  embedding_model: prov-gigapath
+  batch_size: 512
+  train:
+    cap_seed: 0
+
+model:
+  in_features: 1536 # prov-gigapath
+
+metadata:
+  run_name: "HunCRC ${metadata.hyperparams.head} fold ${data.train.val_fold}"
+  description: >-
+    HunCRC tile classifier (${metadata.hyperparams.head} head) on frozen
+    ${data.embedding_model} embeddings, validation fold ${data.train.val_fold}.
+  hyperparams:
+    head: linear
+    embedding_model: ${data.embedding_model}
+    val_fold: ${data.train.val_fold}
+    seed: ${seed}
+    neg_cap: ${data.train.neg_cap}
+    cap_seed: ${data.train.cap_seed}
+    batch_size: ${data.batch_size}
+    max_epochs: ${trainer.max_epochs}
+    lr: ${model.lr}
+    weight_decay: ${model.weight_decay}
+    dropout: ${model.decode_head.dropout}
+    class_weighting: ${model.class_weighting}

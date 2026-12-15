@@ -23,4 +23,4 @@ type PredictSample = tuple[Tensor, TileMetadata]  # embedding, metadata
 
 type PredictInput = tuple[Tensor, TileMetadataBatch]
 
-type Outputs = ...  # TODO define the model output type
+type Outputs = Tensor  # logits from forward, probabilities from predict_step

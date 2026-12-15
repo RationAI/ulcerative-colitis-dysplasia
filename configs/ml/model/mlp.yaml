@@ -1,0 +1,7 @@
+# The linear probe with hidden ReLU layers, as the MLP of the earlier runs.
+defaults:
+  - /ml/model/linear@_here_
+  - _self_
+
+decode_head:
+  hidden_dims: [512, 256]

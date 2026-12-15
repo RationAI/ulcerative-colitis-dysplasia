@@ -1,0 +1,10 @@
+# @package _global_
+# As linear, with the MLP head.
+defaults:
+  - /experiment/ml/train/linear
+  - override /ml/model@model: mlp
+  - _self_
+
+metadata:
+  hyperparams:
+    head: mlp
