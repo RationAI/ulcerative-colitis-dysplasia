@@ -7,11 +7,17 @@ import pandas as pd
 import pytest
 from sklearn.metrics import average_precision_score, roc_auc_score
 
+from ml.data.datasets.labels import REASONS
+from postprocessing.aggregations import SCORES
 from postprocessing.metrics import (
+    EXCLUDED_SLIDE,
     binary_metrics,
     fold_summary,
+    grade_metrics,
     slide_classes,
+    slide_metrics,
     tile_metrics,
+    tiles_in_several_grades,
 )
 
 
@@ -76,9 +82,16 @@ def test_the_specificity_has_no_default() -> None:
         binary_metrics(*_target_score(POS, NEG), ())
 
 
-def test_a_set_with_one_class_only_is_refused() -> None:
-    with pytest.raises(ValueError, match="0 pos, 3 neg"):
-        binary_metrics(*_target_score([], [0.1, 0.2, 0.3]), SPECS)
+def test_a_set_with_one_class_only_cannot_be_computed_and_is_nan() -> None:
+    metrics = binary_metrics(*_target_score([], [0.1, 0.2, 0.3]), SPECS)
+    assert (metrics["n_pos"], metrics["n_neg"], metrics["prevalence"]) == (0, 3, 0.0)
+    computed = [k for k in metrics if k not in ("n_pos", "n_neg", "prevalence")]
+    assert set(computed) == set(binary_metrics(*_target_score(POS, NEG), SPECS)) - {
+        "n_pos",
+        "n_neg",
+        "prevalence",
+    }
+    assert all(np.isnan(metrics[k]) for k in computed if k != "score_dtype")
 
 
 def test_a_target_other_than_one_or_zero_is_refused() -> None:
@@ -90,6 +103,7 @@ def test_a_target_other_than_one_or_zero_is_refused() -> None:
 
 def _joined(rows: list[tuple[str, int, float]]) -> pd.DataFrame:
     joined = pd.DataFrame(rows, columns=["slide", "label", "prediction"])
+    joined["reason"] = np.where(joined["label"] == -1, "unlabelled", "")
     return joined.astype({"prediction": "float32"})
 
 
@@ -104,13 +118,20 @@ def test_tile_metrics_score_the_labelled_tiles_and_count_the_excluded() -> None:
     ) | {"n_excluded": 2}
 
 
-def test_every_slide_gets_one_class_and_unlabelled_slides_never_count() -> None:
-    slides = pd.DataFrame(
+def _slides(names: str, categories: list[str]) -> pd.DataFrame:
+    return pd.DataFrame(
         {
-            "id": [f"id{n}" for n in "abcdef"],
-            "path": [f"/d/{n}.mrxs" for n in "abcdef"],
-            "category": ["adenoma", "negative", "adenoma", "negative", "negative", "x"],
+            "id": [f"id{n}" for n in names],
+            "path": [f"/d/{n}.mrxs" for n in names],
+            "category": categories,
         }
+    )
+
+
+def test_every_slide_gets_one_class_and_unlabelled_slides_never_count() -> None:
+    slides = _slides(
+        "abcdefg",
+        ["adenoma", "negative", "adenoma", "negative", "negative", "x", "negative"],
     )
     joined = _joined(
         [
@@ -120,8 +141,10 @@ def test_every_slide_gets_one_class_and_unlabelled_slides_never_count() -> None:
             ("c", 0, 0.3),  # not a safe category -> other
             ("d", -1, 0.8),  # safe category, nothing labelled -> unlabelled
             ("e", 1, 0.7),  # positive wins over the safe category
+            ("g", -1, 0.6),  # excluded by the label config -> excluded
         ]
     )
+    joined.loc[joined["slide"] == "g", "reason"] = EXCLUDED_SLIDE
     # f: in the slide table, no tiles -> unlabelled
     classes = slide_classes(joined, slides, ["negative", "non_neoplastic_lesion"])
     assert classes.to_dict() == {
@@ -131,19 +154,164 @@ def test_every_slide_gets_one_class_and_unlabelled_slides_never_count() -> None:
         "d": "unlabelled",
         "e": "positive",
         "f": "unlabelled",
+        "g": "excluded",
     }
 
 
-def test_only_auroc_is_averaged_across_folds() -> None:
+def test_excluded_is_read_from_the_reason_not_from_the_label() -> None:
+    # both slides have only -1 tiles on a safe category; only the reason differs
+    slides = _slides("gh", ["negative", "negative"])
+    joined = _joined([("g", -1, 0.6), ("h", -1, 0.6)])
+    joined.loc[joined["slide"] == "g", "reason"] = EXCLUDED_SLIDE
+    classes = slide_classes(joined, slides, ["negative"])
+    assert classes.to_dict() == {"g": "excluded", "h": "unlabelled"}
+    assert EXCLUDED_SLIDE in REASONS
+
+
+def _scores(rows: dict[str, tuple[float, ...]]) -> pd.DataFrame:
+    scores = pd.DataFrame.from_dict(rows, orient="index", columns=list(SCORES))
+    return scores.rename_axis("slide").reset_index().assign(n_tiles=1)
+
+
+def test_slide_metrics_compare_positive_with_safe_slides_per_aggregation() -> None:
+    scores = _scores(
+        {
+            "p1": (0.9, 0.95, 0.8, 0.99),
+            "p2": (0.4, 0.7, 0.3, 0.9),
+            "s1": (0.5, 0.6, 0.2, 0.8),
+            "s2": (0.1, 0.2, 0.0, 0.3),
+            "o": (0.99, 0.99, 0.99, 0.99),  # other, excluded and unlabelled
+            "x": (0.0, 0.0, 0.0, 0.0),  # stay out of the metrics
+            "u": (0.0, 0.0, 0.0, 0.0),
+        }
+    )
+    classes = pd.Series(
+        {
+            "p1": "positive",
+            "p2": "positive",
+            "s1": "safe",
+            "s2": "safe",
+            "o": "other",
+            "x": "excluded",
+            "u": "unlabelled",
+        }
+    )
+    metrics = slide_metrics(scores, classes, SPECS)
+    assert metrics.index.tolist() == list(SCORES)
+    assert (metrics["n_pos"] == 2).all() and (metrics["n_neg"] == 2).all()
+    # mean_all: p2 (0.4) is below s1 (0.5): 3 of 4 pairs ordered
+    assert metrics.loc["mean_all", "auroc"] == 0.75
+    assert metrics.loc["top1pct_mean", "auroc"] == 1.0
+    assert metrics.loc["frac_above_thr", "auroc"] == 1.0
+
+
+def test_a_main_slide_without_a_score_or_a_class_is_refused() -> None:
+    scores = _scores({"p": (0.9,) * 4, "s": (np.nan,) * 4})
+    classes = pd.Series({"p": "positive", "s": "safe"})
+    with pytest.raises(ValueError, match=r"without a score: \['s'\]"):
+        slide_metrics(scores, classes, SPECS)
+    with pytest.raises(ValueError, match=r"without a class: \['s'\]"):
+        slide_metrics(scores, classes.drop("s"), SPECS)
+
+
+def test_an_unlabelled_slide_without_a_score_is_left_out_silently() -> None:
+    scores = _scores({"p": (0.9,) * 4, "s": (0.1,) * 4, "u": (np.nan,) * 4})
+    classes = pd.Series({"p": "positive", "s": "safe", "u": "unlabelled"})
+    assert (slide_metrics(scores, classes, SPECS)["n_pos"] == 1).all()
+
+
+GRADES = {
+    "LG": ["lowgrade_dysplasia"],
+    "HG": ["highgrade_dysplasia"],
+    "LG+HG": ["lowgrade_dysplasia", "highgrade_dysplasia"],
+}
+
+
+def _graded(rows: list[tuple[int, float, float, float]]) -> pd.DataFrame:
+    """Tiles as (label, LG coverage, HG coverage, prediction)."""
+    joined = pd.DataFrame(
+        rows,
+        columns=["label", "lowgrade_dysplasia", "highgrade_dysplasia", "prediction"],
+    )
+    return joined.astype({"prediction": "float32"}).assign(slide="a")
+
+
+def test_a_tile_of_both_grades_is_positive_for_both_and_the_other_grade_drops() -> None:
+    joined = _graded(
+        [
+            (1, 0.5, 0.0, 0.9),  # LG only
+            (1, 0.0, 0.5, 0.8),  # HG only
+            (1, 0.3, 0.2, 0.7),  # both
+            (0, 0.0, 0.0, 0.1),
+            (0, 0.0, 0.0, 0.85),
+            (-1, 0.0, 0.0, 0.99),  # excluded: never scored
+        ]
+    )
+    metrics = grade_metrics(joined, GRADES, SPECS)
+    assert metrics.loc[:, ["n_pos", "n_neg", "n_dropped"]].to_dict("index") == {
+        "LG": {"n_pos": 2, "n_neg": 2, "n_dropped": 1},
+        "HG": {"n_pos": 2, "n_neg": 2, "n_dropped": 1},
+        "LG+HG": {"n_pos": 3, "n_neg": 2, "n_dropped": 0},
+    }
+    # HG: positives 0.8 and 0.7 against negatives 0.1 and 0.85 -> 2 of 4 pairs
+    assert metrics.loc["HG", "auroc"] == 0.5
+    # LG: positives 0.9 and 0.7 -> 3 of 4 pairs; the HG tile 0.8 is not a negative
+    assert metrics.loc["LG", "auroc"] == 0.75
+    assert tiles_in_several_grades(joined, GRADES["LG+HG"]) == 1
+
+
+def test_a_fold_without_hg_gives_nan_hg_metrics_not_an_error() -> None:
+    joined = _graded([(1, 0.5, 0.0, 0.9), (0, 0.0, 0.0, 0.1)])
+    metrics = grade_metrics(joined, GRADES, SPECS)
+    assert metrics.loc["HG", "n_pos"] == 0
+    assert np.isnan(metrics.loc["HG", "auroc"])
+    assert np.isnan(metrics.loc["HG", "sensitivity_at_spec_0.9"])
+    assert metrics.loc["LG", "auroc"] == 1.0
+
+
+def test_grades_pooled_across_folds_are_the_folds_tiles_together() -> None:
+    fold_a = _graded([(1, 0.5, 0.0, 0.9), (0, 0.0, 0.0, 0.1)])
+    fold_b = _graded([(1, 0.0, 0.5, 0.6), (0, 0.0, 0.0, 0.7)])
+    pooled = grade_metrics(pd.concat([fold_a, fold_b]), GRADES, SPECS)
+    assert np.isnan(grade_metrics(fold_a, GRADES, SPECS).loc["HG", "auroc"])
+    assert pooled.loc["HG", "n_pos"] == 1 and pooled.loc["HG", "n_neg"] == 2
+    assert pooled.loc["HG", "auroc"] == 0.5
+
+
+def test_auroc_and_sensitivity_are_averaged_never_auprc_or_thresholds() -> None:
     per_fold = pd.DataFrame(
         {
             "auroc": [0.8, 0.9, 0.7],
             "auprc": [0.5, 0.6, 0.7],
             "prevalence": [0.3, 0.4, 0.5],
-        }
+            "sensitivity_at_spec_0.9": [0.5, 0.6, 0.7],
+            "threshold_at_spec_0.9": [0.4, 0.5, 0.6],
+            "n_pos": [10, 20, 30],
+            "n_neg": [40, 50, 60],
+        },
+        index=[0, 1, 2],
     )
     summary = fold_summary(per_fold)
-    assert summary.columns.tolist() == ["auroc"]
+    assert summary.columns.tolist() == [
+        "auroc",
+        "sensitivity_at_spec_0.9",
+        "n_pos",
+        "n_neg",
+    ]
+    assert summary.index.tolist() == [0, 1, 2, "mean", "std"]
     assert summary.loc["mean", "auroc"] == pytest.approx(0.8)
     # sd with ddof=1, as B-E (np.nanstd(v, ddof=1))
     assert summary.loc["std", "auroc"] == pytest.approx(0.1)
+    assert summary.loc["mean", "sensitivity_at_spec_0.9"] == pytest.approx(0.6)
+    # n per fold next to the mean, never averaged
+    assert summary.loc[[0, 1, 2], "n_pos"].tolist() == [10, 20, 30]
+    assert summary.loc[["mean", "std"], ["n_pos", "n_neg"]].isna().all().all()
+
+
+def test_a_fold_without_a_value_makes_the_mean_nan() -> None:
+    per_fold = pd.DataFrame(
+        {"auroc": [0.8, np.nan, 0.7], "n_pos": [5, 0, 4], "n_neg": [9, 9, 9]}
+    )
+    summary = fold_summary(per_fold)
+    assert np.isnan(summary.loc["mean", "auroc"])
+    assert np.isnan(summary.loc["std", "auroc"])

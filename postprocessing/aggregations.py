@@ -34,6 +34,8 @@ from ml.data.datasets.labels import EXCLUDED
 
 #: the fraction of a slide's tiles averaged by ``top1pct_mean``
 TOP_FRACTION = 0.01
+#: the slide score columns of ``slide_scores``
+SCORES = ("mean_all", "top1pct_mean", "frac_above_thr", "max")
 
 
 def top_count(n: int) -> int:

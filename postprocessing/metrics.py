@@ -1,31 +1,48 @@
-"""Tile metrics and the slide classes of the slide metrics, as in runs B-E.
+"""Tile and slide metrics, and the slide classes, as in runs B-E.
 
 Tile metrics read the labelled tiles only (``label`` 1 or 0). AUPRC depends
 on the prevalence, so every AUPRC carries the prevalence of its own set and
-is never averaged across folds; AUROC may be (``fold_summary``).
+is never averaged across folds; AUROC and the sensitivity at a specificity
+are prevalence-free and may be (``fold_summary``).
+
+Per grade (``grade_metrics``; the user's judgement, not the protocol): a
+positive tile is in the positive set of every grade it has coverage of, so a
+tile with LG and HG is in both. The negatives are the same label-0 tiles for
+every grade, so the AUROCs compare. A positive tile without coverage of the
+evaluated grade is neither positive nor negative: it drops out of that
+evaluation. A set without one of the classes (e.g. a fold without HG) gives
+NaN metrics, not an error.
 
 Slides fall into one class each, in this order:
 
-- ``unlabelled``: no tile labelled 0 or 1 (e.g. 096, 144, 153, 165). They
-  get slide scores (``slide_scores`` counts every tile) but never enter the
-  main slide metrics; they are reported on their own.
+- ``excluded``: excluded by the label config (``exclude.slides`` and the
+  excluded polyp types), read from ``reason == "excluded_slide"``, not from
+  ``label == -1``. B-E put them in ``other``.
+- ``unlabelled``: no tile labelled 0 or 1 (e.g. 096, 144, 153, 165), a
+  property of the data. They get slide scores (``slide_scores`` counts every
+  tile) but never enter the main slide metrics; both classes are reported on
+  their own.
 - ``positive``: a tile labelled 1 (LG/HG), as B-E's ``has_lghg``;
 - ``safe``: a category of the safe groups (``negative.categories``);
 - ``other``: everything else, left out of the slide metrics as in B-E.
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from ml.data.datasets.labels import NEGATIVE, POSITIVE
+from postprocessing.aggregations import SCORES
 from postprocessing.predictions import slide_names
 
 
-#: the metrics that may be averaged across folds (prevalence-free)
-AVERAGEABLE = ("auroc",)
+#: the ``reason`` of every tile of a slide excluded by the label config
+EXCLUDED_SLIDE = "excluded_slide"
+#: the metrics that may be averaged across folds (prevalence-free); never a
+#: threshold, which belongs to its fold and dtype
+AVERAGEABLE_PREFIXES = ("auroc", "sensitivity_at_spec_")
 
 
 def binary_metrics(
@@ -37,41 +54,52 @@ def binary_metrics(
     at specificity ``s`` is the highest one over the thresholds ``t`` (tile
     values, ``score >= t``) whose specificity is at least ``s``; that ``t``
     is reported in the dtype of ``score``, which is reported too. The
-    specificity has no default: the protocol leaves its value open.
+    specificity has no default: the protocol leaves its value open. With one
+    class missing every metric is NaN, as it cannot be computed.
 
     Raises:
-        ValueError: If ``target`` is not 1/0 only, a class is missing or no
-            specificity is asked for.
+        ValueError: If ``target`` is not 1/0 only or no specificity is asked for.
     """
     target = np.asarray(target)
     score = np.asarray(score)
     other = set(np.unique(target).tolist()) - {0, 1}
     if other:
         raise ValueError(f"target must be 1 or 0, got {sorted(other)}")
-    n_pos = int((target == 1).sum())
-    n_neg = int((target == 0).sum())
-    if not n_pos or not n_neg:
-        raise ValueError(f"both classes are needed, got {n_pos} pos, {n_neg} neg")
     if not specificities:
         raise ValueError("ask for at least one specificity")
+    n_pos = int((target == 1).sum())
+    n_neg = int((target == 0).sum())
     metrics: dict[str, float | int | str] = {
         "n_pos": n_pos,
         "n_neg": n_neg,
-        "prevalence": n_pos / (n_pos + n_neg),
-        "auroc": float(roc_auc_score(target, score)),
-        "auprc": float(average_precision_score(target, score)),
+        "prevalence": n_pos / (n_pos + n_neg) if n_pos + n_neg else np.nan,
         "score_dtype": str(score.dtype),
     }
+    keys = [f"{s:g}" for s in specificities]
+    if not n_pos or not n_neg:
+        return metrics | dict.fromkeys(
+            [
+                "auroc",
+                "auprc",
+                *(
+                    f"{m}_at_spec_{k}"
+                    for k in keys
+                    for m in ("sensitivity", "threshold")
+                ),
+            ],
+            np.nan,
+        )
+    metrics["auroc"] = float(roc_auc_score(target, score))
+    metrics["auprc"] = float(average_precision_score(target, score))
     # every distinct score as a threshold, highest first; >= keeps ties together
     order = np.argsort(-score, kind="mergesort")
     ordered = score[order]
     ends = np.flatnonzero(np.r_[ordered[1:] != ordered[:-1], True])
     true_pos = np.cumsum(target[order] == 1)[ends]
     true_neg = n_neg - np.cumsum(target[order] == 0)[ends]
-    for s in specificities:
+    for s, key in zip(specificities, keys, strict=True):
         # one correctly rounded division of counts, not 1 - fpr (two roundings)
         allowed = np.flatnonzero(true_neg / n_neg >= s)
-        key = f"{s:g}"
         if len(allowed):
             best = allowed[-1]  # lowest allowed threshold, highest sensitivity
             metrics[f"sensitivity_at_spec_{key}"] = true_pos[best] / n_pos
@@ -97,34 +125,110 @@ def tile_metrics(
     return metrics | {"n_excluded": len(joined) - len(labelled)}
 
 
+def _has_grade(joined: pd.DataFrame, columns: Sequence[str]) -> pd.Series:
+    return (joined[list(columns)] > 0).any(axis=1)
+
+
+def grade_metrics(
+    joined: pd.DataFrame,
+    grades: Mapping[str, Sequence[str]],
+    specificities: Sequence[float],
+) -> pd.DataFrame:
+    """``binary_metrics`` per grade (module docstring), one row per grade.
+
+    ``grades`` maps a name to its coverage columns, e.g. ``{"LG":
+    ["lowgrade_dysplasia"], "HG": ["highgrade_dysplasia"], "LG+HG": [both]}``.
+    ``n_dropped`` counts the positive tiles left out for having no coverage
+    of the grade. Pooled across folds: pass the folds' tiles concatenated.
+    """
+    positive = joined["label"] == POSITIVE
+    negative = joined["label"] == NEGATIVE
+    rows = {}
+    for name, columns in grades.items():
+        in_grade = positive & _has_grade(joined, columns)
+        tiles = joined[in_grade | negative]
+        rows[name] = binary_metrics(
+            (tiles["label"] == POSITIVE).astype(int).to_numpy(),
+            tiles["prediction"].to_numpy(),
+            specificities,
+        ) | {"n_dropped": int((positive & ~in_grade).sum())}
+    return pd.DataFrame.from_dict(rows, orient="index")
+
+
+def tiles_in_several_grades(joined: pd.DataFrame, columns: Sequence[str]) -> int:
+    """How many positive tiles have coverage of more than one of ``columns``."""
+    positive = joined["label"] == POSITIVE
+    return int((positive & ((joined[list(columns)] > 0).sum(axis=1) > 1)).sum())
+
+
 def slide_classes(
     joined: pd.DataFrame, slides: pd.DataFrame, safe_categories: Iterable[str]
 ) -> pd.Series:
     """The class of every slide of ``slides`` (module docstring), by slide name.
 
-    ``slides`` is the slide table (``id``, ``path``, ``category``);
-    ``safe_categories`` is ``negative.categories`` of the label config.
+    ``joined`` holds ``slide``, ``label`` and ``reason``; ``slides`` is the
+    slide table (``id``, ``path``, ``category``); ``safe_categories`` is
+    ``negative.categories`` of the label config.
     """
     names = pd.Index(slide_names(slides), name="slide")
-    labels = joined.groupby("slide")["label"]
-    labelled = labels.agg(lambda x: x.isin([POSITIVE, NEGATIVE]).any())
-    positive = labels.agg(lambda x: (x == POSITIVE).any())
-    labelled = labelled.reindex(names, fill_value=False).astype(bool)
-    positive = positive.reindex(names, fill_value=False).astype(bool)
+    tiles = joined.groupby("slide")
+
+    def any_tile(column: str, values: Iterable[object]) -> pd.Series:
+        found = tiles[column].agg(lambda x: x.isin(list(values)).any())
+        return found.reindex(names, fill_value=False).astype(bool)
+
+    excluded = any_tile("reason", [EXCLUDED_SLIDE])
+    labelled = any_tile("label", [POSITIVE, NEGATIVE])
+    positive = any_tile("label", [POSITIVE])
     safe = slides["category"].isin(list(safe_categories)).to_numpy()
     classes = np.select(
-        [~labelled, positive, safe],
-        ["unlabelled", "positive", "safe"],
+        [excluded, ~labelled, positive, safe],
+        ["excluded", "unlabelled", "positive", "safe"],
         default="other",
     )
     return pd.Series(classes, index=names, name="slide_class")
 
 
-def fold_summary(per_fold: pd.DataFrame) -> pd.DataFrame:
-    """Mean and sd across folds of the metrics in ``AVERAGEABLE`` only.
+def slide_metrics(
+    scores: pd.DataFrame, classes: pd.Series, specificities: Sequence[float]
+) -> pd.DataFrame:
+    """``binary_metrics`` of positive vs safe slides, one row per aggregation.
 
-    ``per_fold`` has one row per fold. AUPRC and every other metric stay per
-    fold, each AUPRC next to its prevalence.
+    ``scores`` is the output of ``slide_scores``, ``classes`` that of
+    ``slide_classes``. Every other class stays out.
+
+    Raises:
+        ValueError: If a positive or safe slide has no class or no score.
     """
-    columns = [c for c in AVERAGEABLE if c in per_fold]
-    return per_fold[columns].agg(["mean", "std"])
+    by_slide = scores.set_index("slide")
+    missing = sorted(set(by_slide.index) - set(classes.index))
+    if missing:
+        raise ValueError(f"slides without a class: {missing}")
+    main = by_slide[classes.reindex(by_slide.index).isin(["positive", "safe"])]
+    unscored = sorted(main.index[main[list(SCORES)].isna().any(axis=1)])
+    if unscored:
+        raise ValueError(f"positive or safe slides without a score: {unscored}")
+    target = (classes.reindex(main.index) == "positive").astype(int).to_numpy()
+    rows = {
+        name: binary_metrics(target, main[name].to_numpy(), specificities)
+        for name in SCORES
+    }
+    return pd.DataFrame.from_dict(rows, orient="index")
+
+
+def fold_summary(per_fold: pd.DataFrame) -> pd.DataFrame:
+    """The prevalence-free metrics of each fold, their mean and sd, and n.
+
+    ``per_fold`` has one row per fold. The result keeps the averageable
+    columns (``AVERAGEABLE_PREFIXES``) and ``n_pos``/``n_neg`` of every fold,
+    and adds the rows ``mean`` and ``std`` (ddof=1, as B-E) of the averageable
+    ones. A fold without a value (NaN) makes the mean NaN rather than
+    silently averaging fewer folds. AUPRC and the thresholds stay per fold.
+    """
+    averageable = [c for c in per_fold if c.startswith(AVERAGEABLE_PREFIXES)]
+    table = per_fold[[*averageable, "n_pos", "n_neg"]]
+    values = table[averageable].astype(float)
+    summary = pd.DataFrame(
+        {"mean": values.mean(skipna=False), "std": values.std(skipna=False)}
+    ).T
+    return pd.concat([table, summary])
