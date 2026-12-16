@@ -306,6 +306,31 @@ def test_the_stage_refuses_a_file_of_a_slide_of_another_fold(tmp_path: Path) -> 
     assert "JoinError" in result.stderr
 
 
+def test_the_stage_refuses_a_test_preliminary_run_in_place_of_a_fold(
+    tmp_path: Path,
+) -> None:
+    # the split guard reads the config, not the URIs: the join is what stops it
+    client = MlflowClient(_tracking(tmp_path))
+    experiment = client.create_experiment("predict", str(tmp_path / "artifacts"))
+    other = tmp_path / "test_preliminary"
+    other.mkdir()
+    for y, name in enumerate(["201", "202"]):  # slides the train split does not have
+        _write_file(other / f"{name}.parquet", y, [0.3, 0.7])
+    runs = []
+    for fold in [0, 1, 2]:
+        files = other if fold == 0 else _fold_files(fold, tmp_path / f"pred{fold}")
+        run = client.create_run(experiment).info.run_id
+        client.log_artifacts(run, str(files), "predictions")
+        runs.append(f"{fold}:'runs:/{run}/predictions'")
+    result = _run_stage(tmp_path, f"predictions={{{','.join(runs)}}}")
+    assert result.returncode != 0
+    assert "JoinError: prediction files without a slide: 201, 202" in result.stderr
+    stage = client.get_experiment_by_name("test")
+    assert stage is not None
+    (run,) = client.search_runs([stage.experiment_id])
+    assert not client.list_artifacts(run.info.run_id, "thresholds")
+
+
 def test_the_stage_needs_one_prediction_run_per_fold(tmp_path: Path) -> None:
     result = _run_stage(tmp_path, _predictions(tmp_path, [0, 1]))
     assert result.returncode != 0
