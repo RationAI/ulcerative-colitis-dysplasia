@@ -99,7 +99,7 @@ def test_a_slide_without_tiles_gets_no_score_not_zero() -> None:
     assert scores["slide"].tolist() == ["a", "b", "c"]
     assert scores["n_tiles"].tolist() == [1, 0, 0]
     empty = scores.set_index("slide").loc[["b", "c"]]
-    assert empty.drop(columns="n_tiles").isna().all().all()
+    assert empty.drop(columns=["n_tiles", "prediction_dtype"]).isna().all().all()
 
 
 def test_the_output_is_one_row_per_slide_with_the_counts_and_four_scores() -> None:
@@ -112,8 +112,10 @@ def test_the_output_is_one_row_per_slide_with_the_counts_and_four_scores() -> No
         "top1pct_mean",
         "frac_above_thr",
         "max",
+        "prediction_dtype",
     ]
     assert scores["slide"].tolist() == ["a", "b"]
+    assert scores["prediction_dtype"].tolist() == ["float32", "float32"]
     assert scores["n_tiles"].dtype == np.int64
     assert scores["max"].dtype == np.float32
     assert scores["mean_all"].dtype == np.float64
@@ -143,3 +145,12 @@ def test_tied_slides_of_distinct_maxima_is_zero() -> None:
 
 def test_slides_without_a_score_are_not_ties_of_each_other() -> None:
     assert tied_slides(pd.Series([0.4, np.nan, np.nan], dtype="float32")) == 0
+
+
+def test_the_threshold_is_cast_to_the_dtype_actually_stored() -> None:
+    # float64 predictions hold float32(0.7) = 0.69999998...; in float64 it is
+    # below 0.7, cast to float32 the threshold would be equal and count it
+    joined = _joined({"a": [(0, 0.7)]}).astype({"prediction": "float64"})
+    scores = slide_scores(joined, ["a"], 0.7, include_excluded=True)
+    assert scores["prediction_dtype"].tolist() == ["float64"]
+    assert scores["frac_above_thr"].tolist() == [0.0]

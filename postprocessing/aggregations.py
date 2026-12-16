@@ -8,7 +8,11 @@ never logits. For each slide:
 - ``frac_above_thr``: the fraction of its tiles with ``prediction >= threshold``
   (``>=``, as B-E did); the threshold is an argument, never chosen here,
   and is compared in the dtype of the predictions (see ``slide_scores``);
-- ``max``: its highest tile, in the stored dtype (float32).
+- ``max``: its highest tile, in the stored dtype.
+
+The stored dtype is read from the ``prediction`` column, not assumed (the
+callback writes float32 today), and is written into the output as
+``prediction_dtype``, so every table says in which dtype it was computed.
 
 ``include_excluded`` decides whether tiles labelled -1 (carcinoma and the
 other excluded tiles) count, in the scores and in ``n``. B-E counted them:
@@ -49,7 +53,7 @@ def slide_scores(
     *,
     include_excluded: bool,
 ) -> pd.DataFrame:
-    """One row per slide of ``slides``: ``n_tiles`` and the four scores.
+    """One row per slide of ``slides``: ``n_tiles``, the four scores, the dtype.
 
     ``joined`` is the output of ``join_predictions`` (``slide``, ``label``,
     ``prediction``). ``n_tiles`` counts the tiles the scores come from; a
@@ -85,6 +89,7 @@ def slide_scores(
         }
     ).reindex(pd.Index(slides, name="slide"))
     scores["n_tiles"] = scores["n_tiles"].fillna(0).astype("int64")
+    scores["prediction_dtype"] = str(joined["prediction"].dtype)
     return scores.reset_index()
 
 
