@@ -72,9 +72,9 @@ def binary_metrics(
     class missing every metric is NaN, as it cannot be computed.
 
     F1 is at ``score >= threshold``, the threshold cast to the dtype of
-    ``score``; ``threshold`` is one value or one per sample, and ``None``
-    for a set without an agreed threshold (F1 is NaN then). Next to it
-    always ``f1_all_dysplasia`` = ``2p / (1 + p)`` (module docstring).
+    ``score``; ``threshold`` is one value or one per sample. Next to it
+    always ``f1_all_dysplasia`` = ``2p / (1 + p)`` (module docstring). With
+    ``threshold=None`` neither is computed: the set has no F1 at all.
 
     Raises:
         ValueError: If ``target`` is not 1/0 only or no specificity is asked for.
@@ -93,16 +93,17 @@ def binary_metrics(
         "n_pos": n_pos,
         "n_neg": n_neg,
         "prevalence": prevalence,
-        "f1_all_dysplasia": 2 * prevalence / (1 + prevalence),
         "score_dtype": str(score.dtype),
     }
+    if threshold is not None:
+        metrics["f1_all_dysplasia"] = 2 * prevalence / (1 + prevalence)
     keys = [f"{s:g}" for s in specificities]
     if not n_pos or not n_neg:
         return metrics | dict.fromkeys(
             [
                 "auroc",
                 "auprc",
-                "f1",
+                *(["f1"] if threshold is not None else []),
                 *(
                     f"{m}_at_spec_{k}"
                     for k in keys
@@ -113,9 +114,7 @@ def binary_metrics(
         )
     metrics["auroc"] = float(roc_auc_score(target, score))
     metrics["auprc"] = float(average_precision_score(target, score))
-    if threshold is None:
-        metrics["f1"] = np.nan
-    else:
+    if threshold is not None:
         called = score >= np.asarray(threshold, dtype=score.dtype)
         hits = int((called & (target == 1)).sum())
         # 2tp / (2tp + fp + fn), and 2tp + fp + fn = called + n_pos
@@ -244,8 +243,9 @@ def slide_metrics(
     """``binary_metrics`` of positive vs safe slides, one row per aggregation.
 
     ``scores`` is the output of ``slide_scores``, ``classes`` that of
-    ``slide_classes``. Every other class stays out. No slide threshold has
-    been chosen, so F1 is NaN; its baseline is still reported.
+    ``slide_classes``. Every other class stays out. There is no F1 here:
+    protocol §7 asks for AUROC and the sensitivity at a fixed specificity at
+    the slide level, not F1, and no slide threshold is chosen.
 
     Raises:
         ValueError: If a positive or safe slide has no class or no score.

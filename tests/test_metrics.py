@@ -415,10 +415,10 @@ def test_pooled_tiles_are_called_at_the_threshold_of_their_own_fold() -> None:
     assert pooled.loc["LG", "f1"] == 1.0  # one threshold for both would miss a tile
 
 
-def test_a_set_without_a_threshold_has_no_f1_but_its_baseline() -> None:
-    metrics = binary_metrics(*_target_score(POS, NEG), SPECS, threshold=None)
-    assert np.isnan(metrics["f1"])
-    assert metrics["f1_all_dysplasia"] == 2 * (4 / 14) / (1 + 4 / 14)
+def test_a_set_without_a_threshold_has_no_f1_and_no_baseline() -> None:
+    for pos in (POS, []):  # also when one class is missing
+        metrics = binary_metrics(*_target_score(pos, NEG), SPECS, threshold=None)
+        assert not {"f1", "f1_all_dysplasia"} & set(metrics)
 
 
 def test_the_threshold_has_no_default() -> None:
@@ -435,9 +435,9 @@ def test_f1_and_its_baseline_are_never_averaged_across_folds() -> None:
     assert not {"f1", "f1_all_dysplasia"} & set(fold_summary(per_fold).columns)
 
 
-def test_slide_metrics_have_no_f1_without_a_slide_threshold_but_the_baseline() -> None:
+def test_slide_metrics_have_no_f1_at_all() -> None:
+    # protocol §7: AUROC and sensitivity at a fixed specificity, no F1
     scores = _scores({"p": (0.9,) * 4, "s1": (0.1,) * 4, "s2": (0.2,) * 4})
     classes = pd.Series({"p": "positive", "s1": "safe", "s2": "safe"})
     metrics = slide_metrics(scores, classes, SPECS)
-    assert metrics["f1"].isna().all()
-    assert (metrics["f1_all_dysplasia"] == 2 * (1 / 3) / (1 + 1 / 3)).all()
+    assert not {"f1", "f1_all_dysplasia"} & set(metrics.columns)
