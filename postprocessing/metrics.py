@@ -5,6 +5,14 @@ on the prevalence, so every AUPRC carries the prevalence of its own set and
 is never averaged across folds; AUROC and the sensitivity at a specificity
 are prevalence-free and may be (``fold_summary``).
 
+F1 is not a main metric (protocol §6): predicting every tile as dysplasia
+already scores ``2p / (1 + p)``, high at the prevalences here. So F1 comes
+only with that baseline, ``f1_all_dysplasia``, computed from the prevalence
+of the same set, never copied from elsewhere (the protocol's 0.794 is from
+the old labels, p = 0.659). Like AUPRC, it depends on the prevalence and is
+never averaged across folds. Tiles carry the threshold of their fold in a
+``threshold`` column, so a set pooled across folds applies each fold's own.
+
 Per grade (``grade_metrics``; the user's judgement, not the protocol): a
 positive tile is in the positive set of every grade whose coverage passes
 the positive label rule, so a tile with LG and HG is in both. The negatives are the same label-0 tiles for
@@ -48,9 +56,13 @@ AVERAGEABLE_PREFIXES = ("auroc", "sensitivity_at_spec_")
 
 
 def binary_metrics(
-    target: np.ndarray, score: np.ndarray, specificities: Sequence[float]
+    target: np.ndarray,
+    score: np.ndarray,
+    specificities: Sequence[float],
+    *,
+    threshold: float | np.ndarray | None,
 ) -> dict[str, float | int | str]:
-    """AUROC, AUPRC with its prevalence, and the sensitivity at each specificity.
+    """AUROC, AUPRC with its prevalence, the sensitivity at each specificity, F1.
 
     ``target`` is 1/0 and ``score`` the stored probabilities. The sensitivity
     at specificity ``s`` is the highest one over the thresholds ``t`` (tile
@@ -58,6 +70,11 @@ def binary_metrics(
     is reported in the dtype of ``score``, which is reported too. The
     specificity has no default: the protocol leaves its value open. With one
     class missing every metric is NaN, as it cannot be computed.
+
+    F1 is at ``score >= threshold``, the threshold cast to the dtype of
+    ``score``; ``threshold`` is one value or one per sample, and ``None``
+    for a set without an agreed threshold (F1 is NaN then). Next to it
+    always ``f1_all_dysplasia`` = ``2p / (1 + p)`` (module docstring).
 
     Raises:
         ValueError: If ``target`` is not 1/0 only or no specificity is asked for.
@@ -71,10 +88,12 @@ def binary_metrics(
         raise ValueError("ask for at least one specificity")
     n_pos = int((target == 1).sum())
     n_neg = int((target == 0).sum())
+    prevalence = n_pos / (n_pos + n_neg) if n_pos + n_neg else np.nan
     metrics: dict[str, float | int | str] = {
         "n_pos": n_pos,
         "n_neg": n_neg,
-        "prevalence": n_pos / (n_pos + n_neg) if n_pos + n_neg else np.nan,
+        "prevalence": prevalence,
+        "f1_all_dysplasia": 2 * prevalence / (1 + prevalence),
         "score_dtype": str(score.dtype),
     }
     keys = [f"{s:g}" for s in specificities]
@@ -83,6 +102,7 @@ def binary_metrics(
             [
                 "auroc",
                 "auprc",
+                "f1",
                 *(
                     f"{m}_at_spec_{k}"
                     for k in keys
@@ -93,6 +113,13 @@ def binary_metrics(
         )
     metrics["auroc"] = float(roc_auc_score(target, score))
     metrics["auprc"] = float(average_precision_score(target, score))
+    if threshold is None:
+        metrics["f1"] = np.nan
+    else:
+        called = score >= np.asarray(threshold, dtype=score.dtype)
+        hits = int((called & (target == 1)).sum())
+        # 2tp / (2tp + fp + fn), and 2tp + fp + fn = called + n_pos
+        metrics["f1"] = 2 * hits / (int(called.sum()) + n_pos)
     thresholds, true_pos, false_pos = roc_counts(target, score)
     true_neg = n_neg - false_pos
     for s, key in zip(specificities, keys, strict=True):
@@ -113,12 +140,15 @@ def tile_metrics(
 ) -> dict[str, float | int | str]:
     """``binary_metrics`` of the labelled tiles of ``joined``, plus ``n_excluded``.
 
-    ``joined`` is the output of ``join_predictions``; tiles labelled -1 are
-    counted but never scored.
+    ``joined`` is the output of ``join_predictions`` with the fold's
+    ``threshold`` on every tile; tiles labelled -1 are counted but never scored.
     """
     labelled = joined[joined["label"].isin([POSITIVE, NEGATIVE])]
     metrics = binary_metrics(
-        labelled["label"].to_numpy(), labelled["prediction"].to_numpy(), specificities
+        labelled["label"].to_numpy(),
+        labelled["prediction"].to_numpy(),
+        specificities,
+        threshold=labelled["threshold"].to_numpy(),
     )
     return metrics | {"n_excluded": len(joined) - len(labelled)}
 
@@ -147,7 +177,7 @@ def grade_metrics(
     ``positive.min_coverage`` of the label config), so the LG metrics never
     measure a tile that is positive for its HG. ``n_dropped`` counts the
     positive tiles left out of a grade. Pooled across folds: pass the folds'
-    tiles concatenated.
+    tiles concatenated, each with its fold's ``threshold``.
     """
     positive = joined["label"] == POSITIVE
     negative = joined["label"] == NEGATIVE
@@ -159,6 +189,7 @@ def grade_metrics(
             (tiles["label"] == POSITIVE).astype(int).to_numpy(),
             tiles["prediction"].to_numpy(),
             specificities,
+            threshold=tiles["threshold"].to_numpy(),
         ) | {"n_dropped": int((positive & ~in_grade).sum())}
     return pd.DataFrame.from_dict(rows, orient="index")
 
@@ -213,7 +244,8 @@ def slide_metrics(
     """``binary_metrics`` of positive vs safe slides, one row per aggregation.
 
     ``scores`` is the output of ``slide_scores``, ``classes`` that of
-    ``slide_classes``. Every other class stays out.
+    ``slide_classes``. Every other class stays out. No slide threshold has
+    been chosen, so F1 is NaN; its baseline is still reported.
 
     Raises:
         ValueError: If a positive or safe slide has no class or no score.
@@ -228,7 +260,9 @@ def slide_metrics(
         raise ValueError(f"positive or safe slides without a score: {unscored}")
     target = (classes.reindex(main.index) == "positive").astype(int).to_numpy()
     rows = {
-        name: binary_metrics(target, main[name].to_numpy(), specificities)
+        name: binary_metrics(
+            target, main[name].to_numpy(), specificities, threshold=None
+        )
         for name in SCORES
     }
     return pd.DataFrame.from_dict(rows, orient="index")

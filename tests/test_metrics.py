@@ -1,11 +1,12 @@
 """Tile metrics and slide classes -- synthetic data only."""
 
 import inspect
+from fractions import Fraction
 
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.metrics import average_precision_score, f1_score, roc_auc_score
 
 from ml.data.datasets.labels import REASONS
 from postprocessing.aggregations import SCORES
@@ -36,7 +37,7 @@ def _target_score(
 
 def test_auroc_and_auprc_are_sklearns_with_the_prevalence_next_to_auprc() -> None:
     target, score = _target_score(POS, NEG)
-    metrics = binary_metrics(target, score, SPECS)
+    metrics = binary_metrics(target, score, SPECS, threshold=0.5)
     assert metrics["auroc"] == roc_auc_score(target, score)
     assert metrics["auprc"] == average_precision_score(target, score)
     assert metrics["prevalence"] == 4 / 14
@@ -47,7 +48,7 @@ def test_auroc_and_auprc_are_sklearns_with_the_prevalence_next_to_auprc() -> Non
 def test_sensitivity_at_a_specificity_takes_the_lowest_threshold_that_keeps_it() -> (
     None
 ):
-    metrics = binary_metrics(*_target_score(POS, NEG), SPECS)
+    metrics = binary_metrics(*_target_score(POS, NEG), SPECS, threshold=0.5)
     # 0.92: one false positive of ten negatives, specificity exactly 0.9
     assert metrics["sensitivity_at_spec_0.9"] == 0.75
     assert metrics["threshold_at_spec_0.9"] == np.float32(0.92)
@@ -57,20 +58,24 @@ def test_sensitivity_at_a_specificity_takes_the_lowest_threshold_that_keeps_it()
 
 
 def test_the_threshold_at_a_specificity_keeps_the_dtype_of_the_scores() -> None:
-    metrics = binary_metrics(*_target_score(POS, NEG), SPECS)
+    metrics = binary_metrics(*_target_score(POS, NEG), SPECS, threshold=0.5)
     threshold = metrics["threshold_at_spec_0.9"]
     assert isinstance(threshold, np.float32)
 
 
 def test_tied_scores_are_never_split_by_a_threshold() -> None:
     # a positive tied with a negative at 0.9: both are above it or neither
-    metrics = binary_metrics(*_target_score([0.9], [0.9] + [0.1] * 9), SPECS)
+    metrics = binary_metrics(
+        *_target_score([0.9], [0.9] + [0.1] * 9), SPECS, threshold=0.5
+    )
     assert metrics["sensitivity_at_spec_0.9"] == 1.0
     assert metrics["sensitivity_at_spec_0.95"] == 0.0
 
 
 def test_no_threshold_reaching_the_specificity_gives_zero_sensitivity() -> None:
-    metrics = binary_metrics(*_target_score([0.9], [0.9, 0.9] + [0.1] * 8), SPECS)
+    metrics = binary_metrics(
+        *_target_score([0.9], [0.9, 0.9] + [0.1] * 8), SPECS, threshold=0.5
+    )
     assert metrics["sensitivity_at_spec_0.9"] == 0.0
     assert np.isnan(metrics["threshold_at_spec_0.9"])
 
@@ -79,18 +84,16 @@ def test_the_specificity_has_no_default() -> None:
     parameter = inspect.signature(binary_metrics).parameters["specificities"]
     assert parameter.default is inspect.Parameter.empty
     with pytest.raises(ValueError, match="at least one specificity"):
-        binary_metrics(*_target_score(POS, NEG), ())
+        binary_metrics(*_target_score(POS, NEG), (), threshold=0.5)
 
 
 def test_a_set_with_one_class_only_cannot_be_computed_and_is_nan() -> None:
-    metrics = binary_metrics(*_target_score([], [0.1, 0.2, 0.3]), SPECS)
-    assert (metrics["n_pos"], metrics["n_neg"], metrics["prevalence"]) == (0, 3, 0.0)
-    computed = [k for k in metrics if k not in ("n_pos", "n_neg", "prevalence")]
-    assert set(computed) == set(binary_metrics(*_target_score(POS, NEG), SPECS)) - {
-        "n_pos",
-        "n_neg",
-        "prevalence",
-    }
+    metrics = binary_metrics(*_target_score([], [0.1, 0.2, 0.3]), SPECS, threshold=0.5)
+    counts = ("n_pos", "n_neg", "prevalence", "f1_all_dysplasia")
+    assert tuple(metrics[k] for k in counts) == (0, 3, 0.0, 0.0)
+    computed = [k for k in metrics if k not in counts]
+    every = binary_metrics(*_target_score(POS, NEG), SPECS, threshold=0.5)
+    assert set(computed) == set(every) - set(counts)
     assert all(np.isnan(metrics[k]) for k in computed if k != "score_dtype")
 
 
@@ -98,13 +101,13 @@ def test_a_target_other_than_one_or_zero_is_refused() -> None:
     target, score = _target_score(POS, NEG)
     target[0] = -1
     with pytest.raises(ValueError, match=r"1 or 0, got \[-1\]"):
-        binary_metrics(target, score, SPECS)
+        binary_metrics(target, score, SPECS, threshold=0.5)
 
 
 def _joined(rows: list[tuple[str, int, float]]) -> pd.DataFrame:
     joined = pd.DataFrame(rows, columns=["slide", "label", "prediction"])
     joined["reason"] = np.where(joined["label"] == -1, "unlabelled", "")
-    return joined.astype({"prediction": "float32"})
+    return joined.astype({"prediction": "float32"}).assign(threshold=0.5)
 
 
 def test_tile_metrics_score_the_labelled_tiles_and_count_the_excluded() -> None:
@@ -115,6 +118,7 @@ def test_tile_metrics_score_the_labelled_tiles_and_count_the_excluded() -> None:
         np.array([1, 0, 0, 1]),
         np.array([0.8, 0.3, 0.6, 0.4], dtype="float32"),
         SPECS,
+        threshold=0.5,
     ) | {"n_excluded": 2}
 
 
@@ -233,7 +237,7 @@ def _graded(rows: list[tuple[int, float, float, float]]) -> pd.DataFrame:
         rows,
         columns=["label", "lowgrade_dysplasia", "highgrade_dysplasia", "prediction"],
     )
-    return joined.astype({"prediction": "float32"}).assign(slide="a")
+    return joined.astype({"prediction": "float32"}).assign(slide="a", threshold=0.5)
 
 
 def test_a_tile_of_both_grades_is_positive_for_both_and_the_other_grade_drops() -> None:
@@ -355,3 +359,85 @@ def test_a_fold_without_a_value_is_left_out_and_named_next_to_the_mean() -> None
     assert summary.loc["std", "auroc"] == pytest.approx(np.std([0.8, 0.6], ddof=1))
     assert summary.loc["n_folds", "auroc"] == 2
     assert summary.loc["missing_folds", "auroc"] == (1,)
+
+
+# --- F1 and its trivial baseline --------------------------------------------------
+
+
+def test_f1_is_sklearns_at_the_threshold_with_the_all_dysplasia_baseline() -> None:
+    target, score = _target_score(POS, NEG)
+    metrics = binary_metrics(target, score, SPECS, threshold=0.6)
+    assert metrics["f1"] == pytest.approx(f1_score(target, score >= 0.6), abs=0)
+    p = 4 / 14
+    assert metrics["f1_all_dysplasia"] == 2 * p / (1 + p)
+
+
+@pytest.mark.parametrize(
+    ("n_pos", "n_neg", "baseline"),
+    # p = 0.534, 0.582, 0.659, 0.796 (the PR 1 fold range and the old labels).
+    # The protocol's 0.794 is p = 0.659 under the old labels: never copied
+    [(534, 466, 0.6962), (582, 418, 0.7358), (659, 341, 0.7945), (796, 204, 0.8864)],
+)
+def test_the_all_dysplasia_baseline_follows_the_prevalence_of_the_set(
+    n_pos: int, n_neg: int, baseline: float
+) -> None:
+    metrics = binary_metrics(
+        *_target_score([0.9] * n_pos, [0.1] * n_neg), SPECS, threshold=0.5
+    )
+    # calling all dysplasia: tp = n_pos, fp = n_neg, so F1 = 2 n_pos / (2 n_pos + n_neg)
+    exact = Fraction(2 * n_pos, 2 * n_pos + n_neg)
+    assert metrics["f1_all_dysplasia"] == pytest.approx(float(exact), abs=1e-15)
+    assert round(float(exact), 4) == baseline
+    assert metrics["f1"] == 1.0
+
+
+def test_calling_every_tile_dysplasia_scores_the_baseline() -> None:
+    target, score = _target_score(POS, NEG)
+    metrics = binary_metrics(target, score, SPECS, threshold=0.0)
+    assert metrics["f1"] == pytest.approx(metrics["f1_all_dysplasia"], abs=1e-15)
+
+
+def test_a_tile_exactly_at_the_float32_threshold_is_called_dysplasia() -> None:
+    # 0.7 is not a float32: compared in float64 the 0.7 tile would fall below
+    target, score = _target_score([0.7], [0.1])
+    assert binary_metrics(target, score, SPECS, threshold=0.7)["f1"] == 1.0
+
+
+def test_pooled_tiles_are_called_at_the_threshold_of_their_own_fold() -> None:
+    fold_a = _graded([(1, 1.0, 0.0, 0.6), (0, 0.0, 0.0, 0.4)]).assign(threshold=0.5)
+    fold_b = _graded([(1, 1.0, 0.0, 0.8), (0, 0.0, 0.0, 0.7)]).assign(threshold=0.75)
+    pooled = grade_metrics(
+        pd.concat([fold_a, fold_b]),
+        {"LG": ["lowgrade_dysplasia"]},
+        SPECS,
+        min_coverage=0.0,
+    )
+    assert pooled.loc["LG", "f1"] == 1.0  # one threshold for both would miss a tile
+
+
+def test_a_set_without_a_threshold_has_no_f1_but_its_baseline() -> None:
+    metrics = binary_metrics(*_target_score(POS, NEG), SPECS, threshold=None)
+    assert np.isnan(metrics["f1"])
+    assert metrics["f1_all_dysplasia"] == 2 * (4 / 14) / (1 + 4 / 14)
+
+
+def test_the_threshold_has_no_default() -> None:
+    parameter = inspect.signature(binary_metrics).parameters["threshold"]
+    assert parameter.default is inspect.Parameter.empty
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_f1_and_its_baseline_are_never_averaged_across_folds() -> None:
+    per_fold = pd.DataFrame(
+        [binary_metrics(*_target_score(POS, NEG), SPECS, threshold=0.6)] * 2,
+        index=[0, 1],
+    )
+    assert not {"f1", "f1_all_dysplasia"} & set(fold_summary(per_fold).columns)
+
+
+def test_slide_metrics_have_no_f1_without_a_slide_threshold_but_the_baseline() -> None:
+    scores = _scores({"p": (0.9,) * 4, "s1": (0.1,) * 4, "s2": (0.2,) * 4})
+    classes = pd.Series({"p": "positive", "s1": "safe", "s2": "safe"})
+    metrics = slide_metrics(scores, classes, SPECS)
+    assert metrics["f1"].isna().all()
+    assert (metrics["f1_all_dysplasia"] == 2 * (1 / 3) / (1 + 1 / 3)).all()
