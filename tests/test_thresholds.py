@@ -1,11 +1,18 @@
 """The fold thresholds (Youden) -- synthetic data only."""
 
+import os
+import subprocess
+import sys
 from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
+from hydra import compose, initialize_config_dir
+from mlflow import MlflowClient
+from omegaconf import OmegaConf
 from sklearn.metrics import roc_curve
 
 from postprocessing.thresholds import (
@@ -14,6 +21,10 @@ from postprocessing.thresholds import (
     write_thresholds,
     youden_threshold,
 )
+from tests.test_data_module import MODEL, SLIDES, _write_split
+
+
+REPO = Path(__file__).resolve().parents[1]
 
 
 def _b_to_e(target: np.ndarray, score: np.ndarray) -> float:
@@ -171,3 +182,144 @@ def test_a_float32_threshold_that_is_not_a_short_decimal_survives_saving(
     write_thresholds(table, path)
     assert read_thresholds(path)[0] == np.float32(0.7)
     assert "0.699999988" in path.read_text()
+
+
+# --- the stage -----------------------------------------------------------------------
+
+
+def test_the_run_inputs_of_the_stage_have_no_default() -> None:
+    with initialize_config_dir(config_dir=str(REPO / "configs"), version_base=None):
+        config = compose("postprocessing", overrides=["+postprocessing=thresholds"])
+    assert config.split == "train"
+    for key in ("embedding_model", "cache_dir", "predictions"):
+        assert OmegaConf.is_missing(config, key)
+
+
+#: the positive tiles of fold f score POSITIVE_SCORE[f], every negative 0.25
+POSITIVE_SCORE = {0: 0.5, 1: 0.6, 2: 0.7}
+#: slides and tiles of ``_write_split(excluded=True)`` beyond SLIDES, all in fold 1:
+#: 043 (excluded by name) and 107 (serrated), one positive and one negative each
+#: at y = 6 and 7, and a carcinoma tile (label -1) after the tiles of 103
+EXCLUDED = {"043": 6, "107": 7}
+#: labelled tiles per fold: the excluded ones never count
+COUNTS = {0: (3, 9), 1: (3, 11), 2: (3, 12)}
+
+
+def _fold_files(fold: int, root: Path, other_fold: str | None = None) -> Path:
+    """The ``val_fold`` prediction files of one fold of ``_write_split(excluded=True)``.
+
+    Excluded tiles score as if they would change the threshold if they counted.
+    ``other_fold`` adds the file of that slide of another fold.
+    """
+    root.mkdir(parents=True)
+    for y, (name, (slide_fold, n_pos, n_neg)) in enumerate(SLIDES.items()):
+        if slide_fold == fold or name == other_fold:
+            score = [POSITIVE_SCORE[fold]] * n_pos + [0.25] * n_neg
+            score += [0.99] if name == "103" else []  # the carcinoma tile
+            _write_file(root / f"{name}.parquet", y, score)
+    if fold == 1:
+        for name, y in EXCLUDED.items():
+            _write_file(root / f"{name}.parquet", y, [0.1, 0.99])
+    return root
+
+
+def _write_file(path: Path, y: int, score: list[float]) -> None:
+    pd.DataFrame(
+        {"x": range(len(score)), "y": y, "prediction": np.array(score, np.float32)}
+    ).to_parquet(path)
+
+
+def _tracking(tmp_path: Path) -> str:
+    return f"sqlite:///{tmp_path / 'mlflow.db'}"  # local, never the server
+
+
+def _predictions(
+    tmp_path: Path, folds: list[int], other_fold: str | None = None
+) -> str:
+    """One logged predict run per fold, as the override of ``predictions``."""
+    client = MlflowClient(_tracking(tmp_path))
+    experiment = client.create_experiment("predict", str(tmp_path / "artifacts"))
+    runs = []
+    for fold in folds:
+        files = _fold_files(fold, tmp_path / f"pred{fold}", other_fold)
+        run = client.create_run(experiment).info.run_id
+        client.log_artifacts(run, str(files), "predictions")
+        runs.append(f"{fold}:'runs:/{run}/predictions'")
+    return f"predictions={{{','.join(runs)}}}"
+
+
+def _run_stage(tmp_path: Path, *overrides: str) -> subprocess.CompletedProcess[str]:
+    split = _write_split(tmp_path / "split", excluded=True)
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "PYTHONPATH": str(REPO),
+        "MLFLOW_TRACKING_URI": _tracking(tmp_path),
+    }
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "postprocessing.thresholds",
+            f"embedding_model={MODEL}",
+            f"dataset.mlflow_uris.embeddings.{MODEL}.train={split}",
+            f"cache_dir={tmp_path / 'hf'}",
+            "metadata.experiment_name=test",
+            *overrides,
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_python_m_postprocessing_thresholds_logs_each_folds_threshold(
+    tmp_path: Path,
+) -> None:
+    result = _run_stage(tmp_path, _predictions(tmp_path, [0, 1, 2]))
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    client = MlflowClient(_tracking(tmp_path))
+    experiment = client.get_experiment_by_name("test")
+    assert experiment is not None
+    (run,) = client.search_runs([experiment.experiment_id])
+    assert run.info.status == "FINISHED"
+    assert "env/torch" in run.data.params
+    out = Path(client.download_artifacts(run.info.run_id, "thresholds", str(tmp_path)))
+    thresholds = read_thresholds(out / "thresholds.yaml")
+    assert thresholds == {f: np.float32(s) for f, s in POSITIVE_SCORE.items()}
+    assert all(type(t) is np.float32 for t in thresholds.values())
+    table = yaml.safe_load((out / "thresholds.yaml").read_text())
+    assert {f: (r["n_pos"], r["n_neg"]) for f, r in table.items()} == COUNTS
+    inputs = pd.read_csv(out / "inputs.csv", dtype={"file": str})
+    assert sorted(inputs["file"]) == sorted(
+        f"{n}.parquet" for n in [*SLIDES, *EXCLUDED]
+    )
+    for row in inputs.itertuples():
+        assert len(row.sha256) == 64
+
+
+def test_the_stage_refuses_a_file_of_a_slide_of_another_fold(tmp_path: Path) -> None:
+    result = _run_stage(tmp_path, _predictions(tmp_path, [0, 1, 2], other_fold="101"))
+    assert result.returncode != 0
+    assert "JoinError" in result.stderr
+
+
+def test_the_stage_needs_one_prediction_run_per_fold(tmp_path: Path) -> None:
+    result = _run_stage(tmp_path, _predictions(tmp_path, [0, 1]))
+    assert result.returncode != 0
+    assert "one prediction run per fold of train" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("split", "error"),
+    [("test_final", "PermissionError"), ("test_preliminary", "ValueError")],
+)
+def test_the_stage_refuses_any_other_split_before_reading_it(
+    tmp_path: Path, split: str, error: str
+) -> None:
+    result = _run_stage(tmp_path, f"split={split}", "predictions={}")
+    assert result.returncode != 0
+    assert error in result.stderr
+    assert not (tmp_path / "hf").exists()  # nothing was loaded

@@ -27,18 +27,34 @@ and the pruning decided which threshold came out: 4 of 20 000 random small
 sets with ties gave another threshold with ``drop_intermediate`` on or off.
 Comparability with B-E thresholds is gone anyway (IBD-45 tile filter, new
 labels), so nothing is lost.
+
+Run: ``python -m postprocessing.thresholds embedding_model=<model>
+cache_dir=<dir> predictions='{0: <uri>, ...}'``, one ``val_fold``
+prediction run per fold of the split (``configs/postprocessing/thresholds.yaml``).
 """
 
+import hashlib
 import os
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
+import hydra
+import mlflow
 import numpy as np
 import pandas as pd
 import yaml
+from omegaconf import DictConfig
+from rationai.mlkit import autolog, with_cli_args
+from rationai.mlkit.data.datasets import SlidesTilesLoader
+from rationai.mlkit.lightning.loggers import MLFlowLogger
 
+from ml._mlflow_compat import apply_mlflow_compat_patch
+from ml.data.datasets.embeddings import label_tile_table
 from ml.data.datasets.labels import NEGATIVE, POSITIVE
 from ml.data.splits import check_splits
+from ml.environment import environment
+from postprocessing.predictions import join_predictions, read_predictions
 from postprocessing.roc import roc_counts
 
 
@@ -65,6 +81,15 @@ def youden_threshold(target: np.ndarray, score: np.ndarray) -> np.generic:
     return thresholds[np.flatnonzero(j == j.max())[0]]  # highest first
 
 
+def _check_validation_split(split: str) -> None:
+    check_splits([split])
+    if split != VALIDATION_SPLIT:
+        raise ValueError(
+            f"thresholds are chosen on the validation folds ({VALIDATION_SPLIT}),"
+            f" never on {split}"
+        )
+
+
 def fold_thresholds(folds: Mapping[int, pd.DataFrame], split: str) -> pd.DataFrame:
     """The Youden threshold of every fold, one row per fold.
 
@@ -78,12 +103,7 @@ def fold_thresholds(folds: Mapping[int, pd.DataFrame], split: str) -> pd.DataFra
         PermissionError: If ``split`` is test_final.
         ValueError: If ``split`` is any other split than the validation one.
     """
-    check_splits([split])
-    if split != VALIDATION_SPLIT:
-        raise ValueError(
-            f"thresholds are chosen on the validation folds ({VALIDATION_SPLIT}),"
-            f" never on {split}"
-        )
+    _check_validation_split(split)
     rows = {}
     for fold, joined in folds.items():
         labelled = joined[joined["label"].isin([POSITIVE, NEGATIVE])]
@@ -124,3 +144,53 @@ def read_thresholds(path: Path) -> dict[int, np.generic]:
         int(fold): np.dtype(record["dtype"]).type(record["threshold"])
         for fold, record in records.items()
     }
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@with_cli_args(["+postprocessing=thresholds"])
+@hydra.main(config_path="../configs", config_name="postprocessing", version_base=None)
+@autolog
+def main(config: DictConfig, logger: MLFlowLogger) -> None:
+    _check_validation_split(config.split)  # before anything is downloaded
+    apply_mlflow_compat_patch()
+    logger.log_hyperparams(environment())
+    slides, tiles = SlidesTilesLoader.load_slides_and_tiles(
+        [],
+        [config.uri],
+        {"path": "parquet", "split": "train", "cache_dir": config.cache_dir},
+    )
+    labels = hydra.utils.instantiate(config.labels)
+    tiles = label_tile_table(config.split, tiles, slides, labels)
+    tiles = tiles.select_columns(["slide_id", "x", "y", "label"]).to_pandas()
+    slides = slides.select_columns(["id", "path", "fold"]).to_pandas()
+    if set(config.predictions) != set(slides["fold"]):
+        raise ValueError(
+            f"one prediction run per fold of {config.split} is needed:"
+            f" folds {sorted(set(slides['fold']))}, runs for {sorted(config.predictions)}"
+        )
+    fold_of = tiles["slide_id"].map(slides.set_index("id")["fold"])
+    folds, inputs = {}, []
+    with tempfile.TemporaryDirectory() as tmp:
+        for fold, uri in config.predictions.items():
+            directory = Path(
+                mlflow.artifacts.download_artifacts(uri, dst_path=f"{tmp}/{fold}")
+            )
+            folds[fold] = join_predictions(
+                tiles[fold_of == fold], slides, read_predictions(directory)
+            )
+            inputs += [
+                {"fold": fold, "uri": uri, "file": path.name, "sha256": _sha256(path)}
+                for path in sorted(directory.glob("*.parquet"))
+            ]
+        out = Path(tmp, "thresholds")
+        out.mkdir()
+        write_thresholds(fold_thresholds(folds, config.split), out / "thresholds.yaml")
+        pd.DataFrame(inputs).to_csv(out / "inputs.csv", index=False)
+        logger.log_artifacts(str(out), "thresholds")
+
+
+if __name__ == "__main__":
+    main()  # pylint: disable=no-value-for-parameter
