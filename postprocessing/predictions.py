@@ -86,6 +86,12 @@ def join_predictions(
     reasons), ``slides`` holds ``id`` and ``path``, ``predictions`` is the
     output of ``read_predictions``. A slide with no tiles needs no file.
 
+    ``tiles`` must hold exactly the slides the prediction run covered, e.g.
+    only the validation fold of an out-of-fold run. The join is one to one
+    on purpose: every tile must meet a prediction, so a tile table of all
+    slides against the predictions of one fold fails on every other slide.
+    Narrow the tile table before the join; do not relax this check.
+
     Raises:
         JoinError: If any property of the module docstring fails.
     """
