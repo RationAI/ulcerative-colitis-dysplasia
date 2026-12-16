@@ -1,5 +1,6 @@
 """The join of prediction files to the tile table -- synthetic data only."""
 
+import hashlib
 from pathlib import Path
 
 import pandas as pd
@@ -8,6 +9,7 @@ import pytest
 from postprocessing.predictions import (
     SHOWN,
     JoinError,
+    fetch_predictions,
     join_predictions,
     read_predictions,
 )
@@ -152,3 +154,23 @@ def test_an_error_names_at_most_ten_values_and_counts_the_rest(
     values = str(error.value).split(": ", 1)[1]
     assert values.endswith(" (+3 more)")
     assert values.removesuffix(" (+3 more)").split(", ") == sorted(names)[:SHOWN]
+
+
+def test_fetched_predictions_carry_the_sha256_of_every_file_read(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "run"
+    _write(source, "a", [(0, 0), (1, 0)])
+    _write(source, "b", [(0, 1)])
+    frame, inputs = fetch_predictions(str(source), tmp_path / "download")
+    pd.testing.assert_frame_equal(frame, read_predictions(source))
+    assert inputs == [
+        {
+            "uri": str(source),
+            "file": f"{name}.parquet",
+            "sha256": hashlib.sha256(
+                (source / f"{name}.parquet").read_bytes()
+            ).hexdigest(),
+        }
+        for name in ("a", "b")
+    ]
