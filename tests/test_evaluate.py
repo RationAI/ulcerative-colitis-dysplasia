@@ -1,0 +1,278 @@
+"""The evaluation stage end to end -- synthetic data, local MLflow only."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from hydra import compose, initialize_config_dir
+from mlflow import MlflowClient
+from omegaconf import OmegaConf
+
+from tests.test_embeddings import CLASSES
+from tests.test_thresholds import _write_file
+
+
+REPO = Path(__file__).resolve().parents[1]
+MODEL = "prov-gigapath"
+#: name -> (fold, category, polyp type, tiles); 043 and 135 (no tile at all) are
+#: excluded by name, s07 by type; p04 has a carcinoma tile (label -1)
+SPLIT = {
+    "p01": (0, "negative", "Not_applicable", ["lg", "lg", "hg", "neg", "neg"]),
+    "s02": (0, "negative", "Not_applicable", ["neg", "neg", "neg"]),
+    "u03": (0, "non_neoplastic_lesion", "Not_applicable", ["unl", "unl"]),
+    "p04": (1, "negative", "Not_applicable", ["lg", "hg", "hg", "neg", "neg", "crc"]),
+    "s05": (1, "negative", "Not_applicable", ["neg", "neg", "neg"]),
+    "043": (1, "negative", "Not_applicable", ["lg", "neg"]),
+    "s07": (1, "adenoma", "sessile_serrated", ["lg", "neg"]),
+    "135": (1, "negative", "Not_applicable", []),
+}
+#: the prediction of every tile kind; one negative of s02 scores above the positives
+SCORE = {"lg": 0.7, "hg": 0.9, "neg": 0.2, "unl": 0.5, "crc": 0.99}
+#: fold 1 calls its LG tile negative, fold 0 does not
+THRESHOLDS = "thresholds={0:0.6,1:0.8}"
+
+
+def _write_split(root: Path, folds: bool = True) -> str:
+    rows = []
+    for y, (name, (_, _, _, kinds)) in enumerate(SPLIT.items()):
+        for x, kind in enumerate(kinds):
+            tile: dict[str, Any] = {"slide_id": f"id{name}", "x": x, "y": y}
+            tile |= dict.fromkeys(CLASSES, 0.0)
+            if kind == "lg":
+                tile["lowgrade_dysplasia"] = 1.0
+            if kind == "hg":
+                tile["highgrade_dysplasia"] = 1.0
+            if kind == "crc":
+                tile["adenocarcinoma"] = 1.0
+            annotated = kind in ("lg", "hg", "crc")
+            tile["annotation"] = float(annotated)
+            tile["dist_to_lesion_um"] = 0.0 if annotated else 1000.0
+            rows.append(tile | {"embedding": [0.0, 0.0]})
+    slides: dict[str, list[Any]] = {
+        "id": [f"id{n}" for n in SPLIT],
+        "path": [f"/d/{n}.mrxs" for n in SPLIT],
+        "category": [s[1] for s in SPLIT.values()],
+        "polyp_type": [s[2] for s in SPLIT.values()],
+    }
+    if folds:
+        slides["fold"] = [s[0] for s in SPLIT.values()]
+    (root / "slides").mkdir(parents=True)
+    (root / "tiles").mkdir()
+    pq.write_table(pa.Table.from_pydict(slides), root / "slides/0.parquet")
+    pq.write_table(pa.Table.from_pylist(rows), root / "tiles/0.parquet")
+    return str(root)
+
+
+def _files(root: Path, fold: int | None) -> Path:
+    """The prediction files of fold model ``fold`` on its slides (None: all)."""
+    root.mkdir(parents=True)
+    for y, (name, (slide_fold, _, _, kinds)) in enumerate(SPLIT.items()):
+        if (fold is None or slide_fold == fold) and kinds:  # no tile, no file
+            score = [SCORE[k] for k in kinds]
+            if name == "s02":
+                score[0] = 0.75
+            _write_file(root / f"{name}.parquet", y, score)
+    return root
+
+
+def _tracking(tmp_path: Path) -> str:
+    return f"sqlite:///{tmp_path / 'mlflow.db'}"  # local, never the server
+
+
+def _predictions(tmp_path: Path, whole_split: bool) -> str:
+    client = MlflowClient(_tracking(tmp_path))
+    experiment = client.create_experiment("predict", str(tmp_path / "artifacts"))
+    runs = []
+    for fold in (0, 1):
+        files = _files(tmp_path / f"pred{fold}", None if whole_split else fold)
+        run = client.create_run(experiment).info.run_id
+        client.log_artifacts(run, str(files), "predictions")
+        runs.append(f"{fold}:'runs:/{run}/predictions'")
+    return f"predictions={{{','.join(runs)}}}"
+
+
+def _run(
+    tmp_path: Path, split: str, *overrides: str
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "PYTHONPATH": str(REPO),
+        "MLFLOW_TRACKING_URI": _tracking(tmp_path),
+    }
+    data = _write_split(tmp_path / "split", folds=split == "train")
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "postprocessing.evaluate",
+            f"split={split}",
+            f"embedding_model={MODEL}",
+            f"uri={data}",
+            f"cache_dir={tmp_path / 'hf'}",
+            "thresholds_run=abc123",
+            "specificities=[0.5]",
+            "bootstrap_seed=0",
+            "n_resamples=20",
+            "metadata.experiment_name=test",
+            *overrides,
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _evaluation(tmp_path: Path) -> tuple[Any, dict[str, pd.DataFrame]]:
+    client = MlflowClient(_tracking(tmp_path))
+    experiment = client.get_experiment_by_name("test")
+    assert experiment is not None
+    (run,) = client.search_runs([experiment.experiment_id])
+    out = Path(client.download_artifacts(run.info.run_id, "evaluation", str(tmp_path)))
+    tables = {
+        str(p.relative_to(out).with_suffix("")): pd.read_csv(p, dtype={"slide": str})
+        for p in out.rglob("*.csv")
+    }
+    return run, tables
+
+
+def test_the_run_inputs_of_the_stage_have_no_default() -> None:
+    with initialize_config_dir(config_dir=str(REPO / "configs"), version_base=None):
+        config = compose("postprocessing", overrides=["+postprocessing=evaluate"])
+    for key in (
+        "split",
+        "embedding_model",
+        "cache_dir",
+        "predictions",
+        "thresholds",
+        "thresholds_run",
+        "specificities",
+        "bootstrap_seed",
+    ):
+        assert OmegaConf.is_missing(config, key), key
+    assert config.n_resamples == 1000
+
+
+def test_python_m_postprocessing_evaluate_on_the_validation_folds(
+    tmp_path: Path,
+) -> None:
+    result = _run(tmp_path, "train", _predictions(tmp_path, False), THRESHOLDS)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    run, tables = _evaluation(tmp_path)
+    assert run.info.status == "FINISHED"
+    params = run.data.params
+    assert (params["split"], params["thresholds_run"]) == ("train", "abc123")
+    assert "env/torch" in params
+
+    tiles = tables["tiles/per_fold"].set_index("fold")
+    assert tiles[["n_pos", "n_neg", "n_excluded"]].to_dict("index") == {
+        0: {"n_pos": 3, "n_neg": 5, "n_excluded": 2},  # u03 unlabelled
+        1: {"n_pos": 3, "n_neg": 5, "n_excluded": 5},  # 043, s07, carcinoma
+    }
+    assert tiles.loc[0, "prevalence"] == 3 / 8
+    assert tiles.loc[0, "f1_all_dysplasia"] == 2 * (3 / 8) / (1 + 3 / 8)
+    # fold 0 at 0.6: three positives and the 0.75 negative of s02 called, F1 = 6 / 7;
+    # fold 1 at 0.8: two HG called of three positives, nothing else: F1 = 4 / 5
+    assert tiles.loc[0, "f1"] == 6 / 7 and tiles.loc[1, "f1"] == 0.8
+    summary = tables["tiles/summary"].set_index("Unnamed: 0")
+    assert "auroc" in summary and "auprc" not in summary and "f1" not in summary
+
+    pooled = tables["grades/pooled"].set_index("Unnamed: 0")
+    assert pooled.loc["HG", "n_pos"] == 3 and pooled.loc["LG", "n_pos"] == 3
+    assert pooled.loc["LG+HG", "n_neg"] == 10
+
+    slides = tables["slides/per_fold"]
+    assert set(slides["aggregation"]) == {
+        "mean_all",
+        "top1pct_mean",
+        "frac_above_thr",
+        "max",
+    }
+    assert (slides["n_pos"] == 1).all() and (slides["n_neg"] == 1).all()
+    assert "f1" not in slides
+    assert set(tables["excluded/slides"]["slide"]) == {"043", "s07", "135"}
+    p04 = tables["slides/scores"].set_index("slide").loc["p04"]
+    # every tile of the slide counts, the carcinoma one too (as B-E), at 0.8
+    assert p04["max"] == pytest.approx(0.99) and p04["frac_above_thr"] == 3 / 6
+    thresholds = tables["provenance/thresholds"].set_index("fold")
+    assert thresholds["applied"].to_dict() == {
+        0: float(np.float32(0.6)),
+        1: float(np.float32(0.8)),
+    }
+    assert set(tables["unlabelled/slides"]["slide"]) == {"u03"}
+
+    ci = tables["bootstrap"].set_index("Unnamed: 0")
+    assert {"tile/auroc", "slide/max/auroc", "grade_pooled/HG/auroc"} <= set(ci.index)
+    assert (ci["n_resamples"] == 20).all()
+    assert (ci[["n_positive", "n_safe"]] == 2).all().all()
+    assert not {"n_excluded", "n_unlabelled"} & set(ci.columns)  # never resampled
+    with_tiles = [n for n, (*_, kinds) in SPLIT.items() if kinds]  # 135 has no file
+    assert sorted(tables["inputs"]["file"]) == sorted(
+        f"{n}.parquet" for n in with_tiles
+    )
+
+    metrics = run.data.metrics
+    assert (metrics["tile/n_pos"], metrics["tile/n_neg"]) == (6, 10)
+    assert (metrics["slide/n_pos"], metrics["slide/n_neg"]) == (2, 2)
+    assert metrics["tile/prevalence/fold_0"] == 3 / 8
+    for key in ("auroc_vs_safe_negatives/mean", "f1/fold_1", "f1_all_dysplasia/fold_1"):
+        assert f"tile/{key}" in metrics
+    assert metrics["tile/f1/fold_1"] == 0.8
+    assert "slide/max/auroc/ci_high" in metrics
+    assert not any(k.startswith("tile/auroc/") for k in metrics)
+
+
+def test_python_m_postprocessing_evaluate_on_test_preliminary(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path, "test_preliminary", _predictions(tmp_path, True), THRESHOLDS
+    )
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    _, tables = _evaluation(tmp_path)
+    tiles = tables["tiles/per_fold"].set_index("fold")
+    # every fold model scores the whole split
+    assert (tiles["n_pos"] == 6).all() and (tiles["n_neg"] == 10).all()
+    assert (tiles["n_excluded"] == 7).all()
+    assert "grades/pooled" not in tables  # each model already sees every HG tile
+    assert "grade_pooled/HG/auroc" not in set(tables["bootstrap"]["Unnamed: 0"])
+
+
+@pytest.mark.parametrize(
+    ("split", "error"),
+    [("test_final", "PermissionError"), ("validation", "ValueError")],
+)
+def test_the_stage_refuses_other_splits_before_reading(
+    tmp_path: Path, split: str, error: str
+) -> None:
+    result = _run(tmp_path, split, "predictions={}", "thresholds={}")
+    assert result.returncode != 0
+    assert error in result.stderr
+    assert not (tmp_path / "hf").exists()
+
+
+def test_the_stage_needs_one_threshold_per_run(tmp_path: Path) -> None:
+    result = _run(
+        tmp_path, "train", _predictions(tmp_path, False), "thresholds={0:0.6}"
+    )
+    assert result.returncode != 0
+    assert "one threshold per prediction run" in result.stderr
+    assert not (tmp_path / "hf").exists()
+
+
+def test_a_validation_run_given_for_test_preliminary_fails_the_join(
+    tmp_path: Path,
+) -> None:
+    # fold 0's val_fold run lacks the slides of fold 1
+    result = _run(
+        tmp_path, "test_preliminary", _predictions(tmp_path, False), THRESHOLDS
+    )
+    assert result.returncode != 0
+    assert "JoinError: slides with tiles but no prediction file" in result.stderr
