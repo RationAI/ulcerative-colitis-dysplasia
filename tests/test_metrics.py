@@ -146,7 +146,7 @@ def test_every_slide_gets_one_class_and_unlabelled_slides_never_count() -> None:
     )
     joined.loc[joined["slide"] == "g", "reason"] = EXCLUDED_SLIDE
     # f: in the slide table, no tiles -> unlabelled
-    classes = slide_classes(joined, slides, ["negative", "non_neoplastic_lesion"])
+    classes = slide_classes(joined, slides, ["negative", "non_neoplastic_lesion"], [])
     assert classes.to_dict() == {
         "a": "positive",
         "b": "safe",
@@ -163,7 +163,7 @@ def test_excluded_is_read_from_the_reason_not_from_the_label() -> None:
     slides = _slides("gh", ["negative", "negative"])
     joined = _joined([("g", -1, 0.6), ("h", -1, 0.6)])
     joined.loc[joined["slide"] == "g", "reason"] = EXCLUDED_SLIDE
-    classes = slide_classes(joined, slides, ["negative"])
+    classes = slide_classes(joined, slides, ["negative"], [])
     assert classes.to_dict() == {"g": "excluded", "h": "unlabelled"}
     assert EXCLUDED_SLIDE in REASONS
 
@@ -247,7 +247,7 @@ def test_a_tile_of_both_grades_is_positive_for_both_and_the_other_grade_drops() 
             (-1, 0.0, 0.0, 0.99),  # excluded: never scored
         ]
     )
-    metrics = grade_metrics(joined, GRADES, SPECS)
+    metrics = grade_metrics(joined, GRADES, SPECS, min_coverage=0.0)
     assert metrics.loc[:, ["n_pos", "n_neg", "n_dropped"]].to_dict("index") == {
         "LG": {"n_pos": 2, "n_neg": 2, "n_dropped": 1},
         "HG": {"n_pos": 2, "n_neg": 2, "n_dropped": 1},
@@ -257,12 +257,12 @@ def test_a_tile_of_both_grades_is_positive_for_both_and_the_other_grade_drops() 
     assert metrics.loc["HG", "auroc"] == 0.5
     # LG: positives 0.9 and 0.7 -> 3 of 4 pairs; the HG tile 0.8 is not a negative
     assert metrics.loc["LG", "auroc"] == 0.75
-    assert tiles_in_several_grades(joined, GRADES["LG+HG"]) == 1
+    assert tiles_in_several_grades(joined, GRADES["LG+HG"], min_coverage=0.0) == 1
 
 
 def test_a_fold_without_hg_gives_nan_hg_metrics_not_an_error() -> None:
     joined = _graded([(1, 0.5, 0.0, 0.9), (0, 0.0, 0.0, 0.1)])
-    metrics = grade_metrics(joined, GRADES, SPECS)
+    metrics = grade_metrics(joined, GRADES, SPECS, min_coverage=0.0)
     assert metrics.loc["HG", "n_pos"] == 0
     assert np.isnan(metrics.loc["HG", "auroc"])
     assert np.isnan(metrics.loc["HG", "sensitivity_at_spec_0.9"])
@@ -272,10 +272,37 @@ def test_a_fold_without_hg_gives_nan_hg_metrics_not_an_error() -> None:
 def test_grades_pooled_across_folds_are_the_folds_tiles_together() -> None:
     fold_a = _graded([(1, 0.5, 0.0, 0.9), (0, 0.0, 0.0, 0.1)])
     fold_b = _graded([(1, 0.0, 0.5, 0.6), (0, 0.0, 0.0, 0.7)])
-    pooled = grade_metrics(pd.concat([fold_a, fold_b]), GRADES, SPECS)
-    assert np.isnan(grade_metrics(fold_a, GRADES, SPECS).loc["HG", "auroc"])
+    pooled = grade_metrics(pd.concat([fold_a, fold_b]), GRADES, SPECS, min_coverage=0.0)
+    assert np.isnan(
+        grade_metrics(fold_a, GRADES, SPECS, min_coverage=0.0).loc["HG", "auroc"]
+    )
     assert pooled.loc["HG", "n_pos"] == 1 and pooled.loc["HG", "n_neg"] == 2
     assert pooled.loc["HG", "auroc"] == 0.5
+
+
+def test_a_grade_needs_the_coverage_the_positive_label_needed() -> None:
+    # min_coverage 0.5: LG 0.01 does not make the tile an LG tile
+    joined = _graded(
+        [
+            (1, 0.01, 0.9, 0.8),  # HG only
+            (1, 0.6, 0.0, 0.9),  # LG only
+            (1, 0.5, 0.0, 0.7),  # LG exactly at min_coverage: in, as in labelling
+            (0, 0.0, 0.0, 0.1),
+        ]
+    )
+    metrics = grade_metrics(joined, GRADES, SPECS, min_coverage=0.5)
+    assert metrics.loc["LG", ["n_pos", "n_dropped"]].tolist() == [2, 1]
+    assert metrics.loc["HG", ["n_pos", "n_dropped"]].tolist() == [1, 2]
+    assert metrics.loc["LG+HG", ["n_pos", "n_dropped"]].tolist() == [3, 0]
+    assert tiles_in_several_grades(joined, GRADES["LG+HG"], min_coverage=0.5) == 0
+    assert tiles_in_several_grades(joined, GRADES["LG+HG"], min_coverage=0.0) == 1
+
+
+def test_an_excluded_slide_without_tiles_is_excluded_not_unlabelled() -> None:
+    slides = _slides("gk", ["negative", "negative"])
+    joined = _joined([("g", 0, 0.2)])  # k: in exclude.slides, no tile at all
+    classes = slide_classes(joined, slides, ["negative"], ["k"])
+    assert classes.to_dict() == {"g": "safe", "k": "excluded"}
 
 
 def test_auroc_and_sensitivity_are_averaged_never_auprc_or_thresholds() -> None:
@@ -298,20 +325,33 @@ def test_auroc_and_sensitivity_are_averaged_never_auprc_or_thresholds() -> None:
         "n_pos",
         "n_neg",
     ]
-    assert summary.index.tolist() == [0, 1, 2, "mean", "std"]
+    assert summary.index.tolist() == [
+        0,
+        1,
+        2,
+        "mean",
+        "std",
+        "n_folds",
+        "missing_folds",
+    ]
     assert summary.loc["mean", "auroc"] == pytest.approx(0.8)
     # sd with ddof=1, as B-E (np.nanstd(v, ddof=1))
     assert summary.loc["std", "auroc"] == pytest.approx(0.1)
     assert summary.loc["mean", "sensitivity_at_spec_0.9"] == pytest.approx(0.6)
+    assert summary.loc["n_folds", "auroc"] == 3
+    assert summary.loc["missing_folds", "auroc"] == ()
     # n per fold next to the mean, never averaged
     assert summary.loc[[0, 1, 2], "n_pos"].tolist() == [10, 20, 30]
     assert summary.loc[["mean", "std"], ["n_pos", "n_neg"]].isna().all().all()
 
 
-def test_a_fold_without_a_value_makes_the_mean_nan() -> None:
+def test_a_fold_without_a_value_is_left_out_and_named_next_to_the_mean() -> None:
     per_fold = pd.DataFrame(
-        {"auroc": [0.8, np.nan, 0.7], "n_pos": [5, 0, 4], "n_neg": [9, 9, 9]}
+        {"auroc": [0.8, np.nan, 0.6], "n_pos": [5, 0, 4], "n_neg": [9, 9, 9]},
+        index=[0, 1, 2],
     )
     summary = fold_summary(per_fold)
-    assert np.isnan(summary.loc["mean", "auroc"])
-    assert np.isnan(summary.loc["std", "auroc"])
+    assert summary.loc["mean", "auroc"] == pytest.approx(0.7)
+    assert summary.loc["std", "auroc"] == pytest.approx(np.std([0.8, 0.6], ddof=1))
+    assert summary.loc["n_folds", "auroc"] == 2
+    assert summary.loc["missing_folds", "auroc"] == (1,)
