@@ -218,7 +218,6 @@ def test_main_applies_the_mlflow_compat_patch_once(
     monkeypatch.setattr(
         _mlflow_compat, "apply_mlflow_compat_patch", lambda: calls.append(None)
     )
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path / 'mlflow.db'}")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["ml", *_smoke_overrides(tmp_path, max_epochs=1)])
     runpy.run_module("ml", run_name="__main__")  # as python -m ml
