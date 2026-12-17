@@ -149,8 +149,8 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
 
         def statistic(counts: pd.Series) -> dict[str, float]:
             values: dict[str, list[float]] = {}
-            for fold in joined:
-                tile = tile_metrics(repeat_slides(joined[fold], counts), specificities)
+            for fold, fold_tiles in joined.items():
+                tile = tile_metrics(repeat_slides(fold_tiles, counts), specificities)
                 for key in _averageable(tile):
                     values.setdefault(f"tile/{key}", []).append(float(tile[key]))
                 slide = slide_metrics(
