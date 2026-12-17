@@ -1,0 +1,19 @@
+# @package _global_
+# The Youden threshold of every fold model on its own validation fold
+# (postprocessing/thresholds.py). The tile table and folds are those the
+# models were trained on: the train split of the embedding artifact.
+defaults:
+  - /dataset@dataset: huncrc/embedded/mpp049
+  - /labels@labels: huncrc
+  - _self_
+
+split: train # the validation folds; any other split is refused
+embedding_model: ??? # e.g. prov-gigapath
+uri: ${dataset.mlflow_uris.embeddings.${embedding_model}.${split}}
+cache_dir: ??? # HF Arrow copy of the split's tables, tens of GB
+# fold -> the predictions/ artifact of that fold model's val_fold predict run
+predictions: ???
+
+metadata:
+  run_name: "Thresholds ${embedding_model}"
+  description: "Youden threshold of each fold model on its validation fold"
