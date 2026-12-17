@@ -37,6 +37,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from ml.data.datasets.labels import NEGATIVE, POSITIVE
 from postprocessing.aggregations import SCORES
 from postprocessing.predictions import slide_names
+from postprocessing.roc import roc_counts
 
 
 #: the ``reason`` of every tile of a slide excluded by the label config
@@ -92,19 +93,15 @@ def binary_metrics(
         )
     metrics["auroc"] = float(roc_auc_score(target, score))
     metrics["auprc"] = float(average_precision_score(target, score))
-    # every distinct score as a threshold, highest first; >= keeps ties together
-    order = np.argsort(-score, kind="mergesort")
-    ordered = score[order]
-    ends = np.flatnonzero(np.r_[ordered[1:] != ordered[:-1], True])
-    true_pos = np.cumsum(target[order] == 1)[ends]
-    true_neg = n_neg - np.cumsum(target[order] == 0)[ends]
+    thresholds, true_pos, false_pos = roc_counts(target, score)
+    true_neg = n_neg - false_pos
     for s, key in zip(specificities, keys, strict=True):
         # one correctly rounded division of counts, not 1 - fpr (two roundings)
         allowed = np.flatnonzero(true_neg / n_neg >= s)
         if len(allowed):
             best = allowed[-1]  # lowest allowed threshold, highest sensitivity
             metrics[f"sensitivity_at_spec_{key}"] = true_pos[best] / n_pos
-            metrics[f"threshold_at_spec_{key}"] = ordered[ends[best]]
+            metrics[f"threshold_at_spec_{key}"] = thresholds[best]
         else:
             metrics[f"sensitivity_at_spec_{key}"] = 0.0
             metrics[f"threshold_at_spec_{key}"] = np.nan
