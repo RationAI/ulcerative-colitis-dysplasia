@@ -20,6 +20,7 @@ from ml.data.datasets.labels import (
     Negative,
     Positive,
     assign_labels,
+    excluded_slide_names,
     labelled_tiles,
 )
 
@@ -363,3 +364,52 @@ def test_excluded_tiles_never_reach_training() -> None:
     out = labelled_tiles(_label(tiles))
     assert set(out["reason"]) == {""}
     assert all(t[CARCINOMA] == 0 for t in out)
+
+
+# --- excluded slides ----------------------------------------------------------
+
+
+#: one LG tile on every slide of SLIDE_ROWS, as (label, reason) per exclude config,
+#: recorded before the rule moved into excluded_slide_names (behaviour unchanged)
+EXCLUDE_CASES: dict[str, tuple[dict[str, Any], list[str]]] = {
+    "by name": (
+        {"slides": ("043",)},
+        ["", "", "excluded_slide", "", "", ""],
+    ),
+    "by polyp type": (
+        {"slides": (), "polyp_types": ("sessile_serrated",)},
+        ["", "", "", "", "", "excluded_slide"],
+    ),
+    "both": (
+        {"slides": ("043", "005"), "polyp_types": ("sessile_serrated", "hyperplastic")},
+        [
+            "",
+            "",
+            "excluded_slide",
+            "excluded_slide",
+            "excluded_slide",
+            "excluded_slide",
+        ],
+    ),
+    "none": ({"slides": ()}, ["", "", "", "", "", ""]),
+}
+
+
+@pytest.mark.parametrize("case", EXCLUDE_CASES)
+def test_assign_labels_excludes_the_same_slides_as_before(case: str) -> None:
+    exclude, reasons = EXCLUDE_CASES[case]
+    tiles = [_tile(slide_id=r[0], lg=1.0, annotation=1.0) for r in SLIDE_ROWS]
+    expected = [(EXCLUDED, r) if r else (POSITIVE, "") for r in reasons]
+    assert _outcomes(_label(tiles, _config(exclude=exclude))) == expected
+
+
+def test_excluded_slide_names_are_the_same_from_a_dataset_or_a_dataframe() -> None:
+    exclude = Exclude(slides=("043", "999"), polyp_types=("sessile_serrated",))
+    expected = {"043", "999", "006"}  # a listed name stays even without a slide
+    assert excluded_slide_names(SLIDES, exclude) == expected
+    assert excluded_slide_names(SLIDES.to_pandas(), exclude) == expected
+
+
+def test_excluded_slide_names_need_no_polyp_type_without_polyp_types() -> None:
+    slides = Dataset.from_dict({"id": ["h1"], "path": ["/d/1_1_HE_A.czi"]})
+    assert excluded_slide_names(slides, Exclude(slides=("x",))) == {"x"}

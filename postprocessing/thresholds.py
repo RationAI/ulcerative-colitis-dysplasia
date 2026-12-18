@@ -33,14 +33,12 @@ cache_dir=<dir> predictions='{0: <uri>, ...}'``, one ``val_fold``
 prediction run per fold of the split (``configs/postprocessing/thresholds.yaml``).
 """
 
-import hashlib
 import os
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
 import hydra
-import mlflow
 import numpy as np
 import pandas as pd
 import yaml
@@ -54,7 +52,7 @@ from ml.data.datasets.embeddings import label_tile_table
 from ml.data.datasets.labels import NEGATIVE, POSITIVE
 from ml.data.splits import check_splits
 from ml.environment import environment
-from postprocessing.predictions import join_predictions, read_predictions
+from postprocessing.predictions import fetch_predictions, join_predictions
 from postprocessing.roc import roc_counts
 
 
@@ -146,10 +144,6 @@ def read_thresholds(path: Path) -> dict[int, np.generic]:
     }
 
 
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 @with_cli_args(["+postprocessing=thresholds"])
 @hydra.main(config_path="../configs", config_name="postprocessing", version_base=None)
 @autolog
@@ -175,16 +169,9 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
     folds, inputs = {}, []
     with tempfile.TemporaryDirectory() as tmp:
         for fold, uri in config.predictions.items():
-            directory = Path(
-                mlflow.artifacts.download_artifacts(uri, dst_path=f"{tmp}/{fold}")
-            )
-            folds[fold] = join_predictions(
-                tiles[fold_of == fold], slides, read_predictions(directory)
-            )
-            inputs += [
-                {"fold": fold, "uri": uri, "file": path.name, "sha256": _sha256(path)}
-                for path in sorted(directory.glob("*.parquet"))
-            ]
+            predictions, files = fetch_predictions(uri, Path(tmp, str(fold)))
+            folds[fold] = join_predictions(tiles[fold_of == fold], slides, predictions)
+            inputs += [{"fold": fold} | row for row in files]
         out = Path(tmp, "thresholds")
         out.mkdir()
         write_thresholds(fold_thresholds(folds, config.split), out / "thresholds.yaml")

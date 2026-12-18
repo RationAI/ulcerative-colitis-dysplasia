@@ -16,9 +16,11 @@ join relies on and names the offending values when one fails.
 Rows are joined by key, never by position: neither table has a defined order.
 """
 
+import hashlib
 from collections.abc import Iterable
 from pathlib import Path
 
+import mlflow
 import pandas as pd
 
 
@@ -75,6 +77,28 @@ def read_predictions(directory: Path) -> pd.DataFrame:
         empty = {"slide": "object", "x": "int64", "y": "int64", "prediction": "float32"}
         return pd.DataFrame({c: pd.Series(dtype=t) for c, t in empty.items()})
     return pd.concat(frames, ignore_index=True)[["slide", "x", "y", "prediction"]]
+
+
+def fetch_predictions(
+    uri: str, directory: Path
+) -> tuple[pd.DataFrame, list[dict[str, str]]]:
+    """Download the prediction files at ``uri`` into ``directory`` and read them.
+
+    Returns the ``read_predictions`` table and the provenance of every file
+    read: ``uri``, ``file`` and its ``sha256``. No upstream artifact has a
+    version, so the hash of what was read is the data identifier. Every stage
+    that reads predictions comes through here, so they all hash alike.
+    """
+    local = Path(mlflow.artifacts.download_artifacts(uri, dst_path=str(directory)))
+    inputs = [
+        {
+            "uri": uri,
+            "file": path.name,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        for path in sorted(local.glob("*.parquet"))
+    ]
+    return read_predictions(local), inputs
 
 
 def join_predictions(

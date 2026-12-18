@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from datasets import Dataset
 
 
@@ -172,6 +173,24 @@ def _label_batch(
     return {"label": label.tolist(), "reason": reason}
 
 
+def excluded_slide_names(slides: Dataset | pd.DataFrame, exclude: Exclude) -> set[str]:
+    """The names of the slides ``exclude`` drops whole.
+
+    ``exclude.slides`` and every slide of ``slides`` whose ``polyp_type`` is
+    in ``exclude.polyp_types``; names are the ``path`` stems. The rule lives
+    only here: labelling and the evaluation's slide classes both read it, so
+    the evaluation can never score a slide the labels excluded.
+    """
+    excluded = set(exclude.slides)
+    if exclude.polyp_types:
+        types = set(exclude.polyp_types)
+        names = [Path(path).stem for path in slides["path"]]
+        excluded |= {
+            n for n, t in zip(names, slides["polyp_type"], strict=True) if t in types
+        }
+    return excluded
+
+
 def assign_labels(tiles: Dataset, slides: Dataset, config: LabelConfig) -> Dataset:
     """Add ``label`` (1, 0 or -1) and ``reason`` (why -1, else "") to every tile.
 
@@ -184,12 +203,7 @@ def assign_labels(tiles: Dataset, slides: Dataset, config: LabelConfig) -> Datas
     """
     ids = list(slides["id"])
     names = [Path(path).stem for path in slides["path"]]
-    excluded = set(config.exclude.slides)
-    if config.exclude.polyp_types:
-        types = set(config.exclude.polyp_types)
-        excluded |= {
-            n for n, t in zip(names, slides["polyp_type"], strict=True) if t in types
-        }
+    excluded = excluded_slide_names(slides, config.exclude)
     excluded_slide_ids = {i for i, n in zip(ids, names, strict=True) if n in excluded}
 
     neg = config.negative

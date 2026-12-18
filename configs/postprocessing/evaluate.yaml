@@ -1,0 +1,39 @@
+# @package _global_
+# Tile, grade and slide metrics of the fold models on one split
+# (postprocessing/evaluate.py). Nothing here is chosen on the evaluated data.
+defaults:
+  - /dataset@dataset: huncrc/embedded/mpp049
+  - /labels@labels: huncrc
+  - _self_
+
+split: ??? # train (out-of-fold) or test_preliminary (model selection)
+embedding_model: ??? # e.g. prov-gigapath
+uri: ${dataset.mlflow_uris.embeddings.${embedding_model}.${split}}
+cache_dir: ??? # HF Arrow copy of the split's tables, tens of GB
+# fold -> the predictions/ artifact of that fold model's predict run on split
+predictions: ???
+# fold -> its threshold, copied in full from thresholds/thresholds.yaml
+thresholds: ???
+thresholds_run: ??? # run ID of the thresholds stage; provenance only
+specificities: ??? # e.g. [0.90, 0.95]; the protocol leaves the value open
+grades: # coverage columns per grade; a tile counts by the positive label rule
+  LG: [lowgrade_dysplasia]
+  HG: [highgrade_dysplasia]
+  LG+HG: [lowgrade_dysplasia, highgrade_dysplasia]
+include_excluded: true # slide scores over every tile of a slide, as B-E
+n_resamples: 1000 # protocol: percentile bootstrap, 1000 resamples
+bootstrap_seed: ???
+
+metadata:
+  run_name: "Evaluation ${embedding_model} ${split}"
+  description: "Tile, grade and slide metrics of the fold models on ${split}"
+  hyperparams:
+    split: ${split}
+    embedding_model: ${embedding_model}
+    predictions: ${predictions}
+    thresholds: ${thresholds}
+    thresholds_run: ${thresholds_run}
+    specificities: ${specificities}
+    include_excluded: ${include_excluded}
+    n_resamples: ${n_resamples}
+    bootstrap_seed: ${bootstrap_seed}

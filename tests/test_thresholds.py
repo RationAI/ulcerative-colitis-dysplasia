@@ -95,6 +95,15 @@ def test_a_useless_score_gives_the_threshold_one() -> None:
     assert threshold == np.float32(1.0) and isinstance(threshold, np.float32)
 
 
+def test_a_constant_score_gives_the_threshold_one() -> None:
+    # one distinct value everywhere, as the constant baselines of protocol §9
+    # ("predict all dysplasia", the majority class): a single ROC point
+    target = np.array([1, 1, 0, 0])
+    score = np.ones(4, dtype=np.float32)
+    threshold = youden_threshold(target, score)
+    assert threshold == np.float32(1.0) and isinstance(threshold, np.float32)
+
+
 def test_no_threshold_without_both_classes() -> None:
     with pytest.raises(ValueError, match="0 pos, 2 neg"):
         youden_threshold(np.array([0, 0]), np.array([0.1, 0.2], dtype=np.float32))
