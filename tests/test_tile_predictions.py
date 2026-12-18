@@ -85,12 +85,14 @@ def _artifacts(client: MlflowClient, run_id: str, root: Path) -> dict[str, Path]
 
 
 def test_one_file_per_predicted_slide(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     uri = _write_split(tmp_path / "train")
     _add_empty_slide(uri)
     data = _data_module(uri, tmp_path / "hf", 1, 3)
     tracking = f"sqlite:///{tmp_path / 'mlflow.db'}"  # local, never the server
+    # the logger makes MLflow write this variable; monkeypatch restores it after
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking)
     logger = MLFlowLogger(
         experiment_name="test",
         tracking_uri=tracking,
