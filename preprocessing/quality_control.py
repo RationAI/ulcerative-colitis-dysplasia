@@ -14,11 +14,9 @@ from tqdm.asyncio import tqdm
 
 
 class QCParameters(TypedDict):
-    mask_level: int
-    sample_level: int
     check_residual: bool
     check_folding: bool
-    check_focus: bool
+    check_blur: bool
     wb_correction: bool
 
 
