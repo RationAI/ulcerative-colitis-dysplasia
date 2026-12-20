@@ -1,5 +1,5 @@
 # @package _global_
 
-#: Trained at 20x only (~0.5 mpp). One deployment serves both cohorts.
+#: Trained at 20x only (~0.5 mpp). Same production deployment as Virchow2.
 model: prov-gigapath
-svc: http://rayservice-model-huncrc-serve-svc.rationai-jobs-ns.svc.cluster.local:8000
+svc: http://rayservice-model-serve-svc.rationai-jobs-ns.svc.cluster.local:8000
