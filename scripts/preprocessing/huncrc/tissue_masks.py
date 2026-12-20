@@ -29,7 +29,12 @@ submit_job(
             f"export MLFLOW_TRACKING_PASSWORD='{MLFLOW_TOKEN}'; set -x"
         ),
         "uv sync --frozen",
-        "uv run python -m preprocessing.tissue_masks +dataset=huncrc/processed",
+        #: HunCRC .mrxs: level 3 is ~5 Gpx per slide (~2 days for 200 slides);
+        #: level 5 gives the same tissue coverage in ~14 min.
+        (
+            "uv run python -m preprocessing.tissue_masks +dataset=huncrc/processed "
+            "level=5 max_concurrent=8"
+        ),
     ],
     storage=[storage.secure.DATA, storage.secure.PROJECTS],
 )
