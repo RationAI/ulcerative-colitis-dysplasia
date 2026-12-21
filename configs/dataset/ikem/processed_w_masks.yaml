@@ -3,9 +3,9 @@ defaults:
   - _self_
 
 mlflow_uris:
-  qc: mlflow-artifacts:/111/10ec53e2cefd4e589e2d76d3373c8286/artifacts/qc_output
-  epithelium: mlflow-artifacts:/111/<EPI_RUN>/artifacts/epithelium_masks
+  qc: mlflow-artifacts:/87/7f98a9b858ab4f95aff040920ea197b1/artifacts/qc_output
+  epithelium: mlflow-artifacts:/87/<EPI_RUN>/artifacts/epithelium_masks
   splits:
-      train: mlflow-artifacts:/111/e8175ecf823d403ca5b629a9bb3cf874/artifacts/train.csv
-      test_preliminary: mlflow-artifacts:/111/e8175ecf823d403ca5b629a9bb3cf874/artifacts/test_preliminary.csv
-      test_final: mlflow-artifacts:/111/e8175ecf823d403ca5b629a9bb3cf874/artifacts/test_final.csv
+      train: mlflow-artifacts:/87/<SPLIT_RUN>/artifacts/train.csv
+      test_preliminary: mlflow-artifacts:/87/<SPLIT_RUN>/artifacts/test_preliminary.csv
+      test_final: mlflow-artifacts:/87/<SPLIT_RUN>/artifacts/test_final.csv
