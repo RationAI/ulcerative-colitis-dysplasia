@@ -11,7 +11,24 @@ from pathlib import Path
 import pandas as pd
 from omegaconf import DictConfig
 
-from preprocessing.readers.common import get_df
+from preprocessing.readers.common import add_grades, get_df
+
+
+def slide_stratum(category: str, grade: str) -> str:
+    """Stratification key for the split (IBD-A-46).
+
+    "negative" alone would mix three different kinds of slides: true
+    negatives, non-neoplastic lesions, and adenoma/CRC without LG/HG --
+    only the first two are safe sources of negative tiles, so they get
+    their own strata and the rest falls back to grade.
+    """
+    if category == "negative":
+        return "negative"
+    if category == "non_neoplastic_lesion":
+        return "non_neoplastic_lesion"
+    if grade in ("LG", "HG"):
+        return grade
+    return "other_positive"
 
 
 def extract_case_id(stem: str) -> str:
@@ -59,5 +76,24 @@ def create_dataset(config: DictConfig) -> tuple[pd.DataFrame, list[str]]:
     )
 
     dataset_df = dataset_df[["case_id", "slide_path", "annot_path"]]
+
+    #: Per-slide grade/n_polygons for the split stage (LG/HG are the first
+    #: two target_groups in raw.yaml), so the split never parses JSONs.
+    lg_class, hg_class = config.dataset.target_groups[:2]
+    dataset_df = add_grades(dataset_df, lg_class, hg_class)
+
+    #: Slide categories from the cohort's own slide-level CSV (explicit
+    #: columns, no name guessing) and the resulting stratum.
+    cats = pd.read_csv(
+        Path(config.dataset.data_path) / "slide_level_annotations.csv", dtype=str
+    )
+    cats["slideID"] = cats["slideID"].str.zfill(3)
+    dataset_df["category"] = dataset_df.index.map(cats.set_index("slideID")["CATEGORY"])
+    dataset_df["stratum"] = [
+        slide_stratum(category, grade)
+        for category, grade in zip(
+            dataset_df["category"], dataset_df["grade"], strict=True
+        )
+    ]
 
     return dataset_df, missing_slides

@@ -11,7 +11,7 @@ from pathlib import Path
 import pandas as pd
 from omegaconf import DictConfig
 
-from preprocessing.readers.common import get_df
+from preprocessing.readers.common import add_grades, get_df
 
 
 def extract_case_id(stem: str) -> str:
@@ -75,5 +75,10 @@ def create_dataset(config: DictConfig) -> tuple[pd.DataFrame, list[str]]:
 
     dataset_df = dataset_df.set_index("slide_id")
     dataset_df = dataset_df[["case_id", "slide_path", "annot_path", "clarity"]]
+
+    #: Per-slide grade/n_polygons for the split stage (LG/HG are the first two
+    #: target_groups in raw.yaml), so the split never parses annotation JSONs.
+    lg_class, hg_class = config.dataset.target_groups[:2]
+    dataset_df = add_grades(dataset_df, lg_class, hg_class)
 
     return dataset_df, missing_slides

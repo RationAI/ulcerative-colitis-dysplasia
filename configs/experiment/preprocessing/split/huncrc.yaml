@@ -1,0 +1,6 @@
+# @package _global_
+
+#: Stratify on the finer stratum, which separates safe negatives
+#: (negative, non_neoplastic_lesion) from adenoma/CRC without LG/HG
+#: (other_positive, IBD-A-46). Full redraw of all splits per IBD-42.
+stratify_column: stratum
