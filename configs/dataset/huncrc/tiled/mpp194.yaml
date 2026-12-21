@@ -2,7 +2,7 @@ defaults:
   - /dataset/huncrc/processed_w_masks@_here_
   - _self_
 
-#: Native pyramid level 4. mpp from code comments — verify with openslide before first run.
+#: Native pyramid level 4. mpp verified with openslide (slide 001).
 mpp: 1.940
 tile_extent: 224
 stride: 112
