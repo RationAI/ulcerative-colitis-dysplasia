@@ -3,4 +3,4 @@ defaults:
   - _self_
 
 mlflow_uris:
-  dataset: mlflow-artifacts:/168/<DATASET_RUN>/artifacts/dataset.csv
+  dataset: mlflow-artifacts:/168/eda3cb48c1514559a6058562c1b21b0d/artifacts/dataset.csv
