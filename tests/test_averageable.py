@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from postprocessing.aggregations import slide_scores
+from postprocessing.breakdowns import group_rates
 from postprocessing.metrics import (
     AVERAGEABLE_PREFIXES,
     binary_metrics,
@@ -28,6 +29,7 @@ AVERAGEABLE = {
     "sensitivity_at_spec_0.9": True,
     "specificity_at_threshold": True,
     "auroc_slide_median": True,
+    "fraction_above_threshold": True,
     # depend on the prevalence (protocol §6)
     "auprc": False,
     "prevalence": False,
@@ -37,6 +39,8 @@ AVERAGEABLE = {
     "threshold_at_spec_0.9": False,
     "score_dtype": False,
     "prediction_dtype": False,
+    # the fold models' scores are on no common scale
+    "median_score": False,
     # counts and flags
     "n_pos": False,
     "n_neg": False,
@@ -88,6 +92,7 @@ def _produced() -> set[str]:
         *slide_metrics(scores, classes, [0.9]).to_dict("index").values(),
         dict.fromkeys(aurocs),
         dict.fromkeys(scores),
+        dict.fromkeys(group_rates(joined, joined[["normal"]])),
     ]
     return {key for metrics in keys for key in metrics}
 

@@ -1,0 +1,106 @@
+"""Score of tile groups at the fold's threshold: shortcut test (§5), breakdowns (§11).
+
+Every group is a boolean column over the joined tiles, so a bootstrap
+replicate that repeats a slide repeats its groups too. A group reports its
+size, the median score and the fraction of its tiles at or above the
+fold's threshold: the sensitivity for dysplasia, the false-positive rate for
+normal and inflammation, and only descriptive for the classes that are never
+negative.
+
+- §5 shortcut: normal tiles of positive slides against normal tiles of safe
+  slides, and all label-0 tiles of safe slides (B-E's third row: the
+  unannotated tiles of negative slides are negatives by the label rule but
+  are not in a normal set). There is no verdict: the pass limit is open for
+  the pathologists (protocol §13).
+- §11 breakdowns: slide category x tissue, on the slides of the main result
+  only (positive and safe); excluded and unlabelled slides have their own
+  tables. The category ``all`` takes every slide of the main result, so
+  inflammation anywhere is one row and the tiles of non-neoplastic-lesion
+  slides another (protocol §11 names both).
+"""
+
+import numpy as np
+import pandas as pd
+
+from ml.data.datasets.labels import NEGATIVE
+
+
+#: the slide classes of the main result, the only ones §11 reads
+MAIN = ("positive", "safe")
+#: the category of every slide of the main result together
+ALL = "all"
+
+
+def group_rates(joined: pd.DataFrame, groups: pd.DataFrame) -> pd.DataFrame:
+    """Per column of ``groups``: n_slides, n_tiles, median score, fraction called.
+
+    ``joined`` holds ``slide``, ``prediction`` and ``threshold`` (the fold's);
+    ``groups`` has its index and one boolean column per group. A tile is
+    called at ``prediction >= threshold``, the threshold cast to the dtype of
+    the scores as for F1. An empty group has n 0 and NaN rates.
+    """
+    score = joined["prediction"].to_numpy()
+    called = score >= joined["threshold"].to_numpy().astype(score.dtype)
+    rows = {}
+    for name in groups:
+        member = groups[name].to_numpy(dtype=bool)
+        n = int(member.sum())
+        rows[name] = {
+            "n_slides": int(joined["slide"][member].nunique()),
+            "n_tiles": n,
+            "median_score": float(np.median(score[member])) if n else np.nan,
+            "fraction_above_threshold": float(called[member].mean()) if n else np.nan,
+        }
+    columns = ["n_slides", "n_tiles", "median_score", "fraction_above_threshold"]
+    return pd.DataFrame.from_dict(rows, orient="index", columns=columns)
+
+
+def shortcut_groups(
+    joined: pd.DataFrame, normal: str, classes: pd.Series
+) -> pd.DataFrame:
+    """The three §5 groups for the normal set in the boolean column ``normal``.
+
+    ``classes`` is the output of ``slide_classes``.
+    """
+    slide_class = joined["slide"].map(classes)
+    positive, safe = slide_class == "positive", slide_class == "safe"
+    return pd.DataFrame(
+        {
+            "normal_in_positive": joined[normal] & positive,
+            "normal_in_safe": joined[normal] & safe,
+            "negative_in_safe": (joined["label"] == NEGATIVE) & safe,
+        }
+    )
+
+
+def category_groups(
+    tissues: pd.DataFrame,
+    slides: pd.Series,
+    classes: pd.Series,
+    categories: pd.Series,
+) -> pd.DataFrame:
+    """Every slide category x tissue of the main result, as a (category, tissue) column.
+
+    ``tissues`` holds one boolean column per tissue over the joined tiles,
+    ``slides`` the slide name of each of those tiles. ``classes`` maps a slide
+    name to its class (``slide_classes``) and ``categories`` to its category.
+    Only the categories that occur on a positive or safe slide get columns,
+    and ``all`` takes them together.
+
+    Raises:
+        ValueError: If a slide category is named ``all``.
+    """
+    if ALL in set(categories):
+        raise ValueError(f"a slide category cannot be named {ALL!r}")
+    main = slides.map(classes).isin(MAIN)
+    category = slides.map(categories).where(main)
+    members = {c: category == c for c in sorted(category.dropna().unique())}
+    members[ALL] = main
+    return pd.DataFrame(
+        {
+            (c, tissue): tissues[tissue] & member
+            for c, member in members.items()
+            for tissue in tissues
+        },
+        index=tissues.index,
+    )
