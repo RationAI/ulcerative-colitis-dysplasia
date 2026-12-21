@@ -1,6 +1,7 @@
 import asyncio
 from pathlib import Path
 
+import httpx
 import hydra
 import mlflow.artifacts
 import pandas as pd
@@ -12,10 +13,21 @@ from tqdm import tqdm
 
 
 async def segment_epithel(
-    slides: list[str], tissue_masks_dir: Path, output_dir: Path, max_concurrent: int
+    slides: list[str],
+    tissue_masks_dir: Path,
+    output_dir: Path,
+    max_concurrent: int,
+    model: str,
+    svc: str,
+    request_timeout: int,
 ) -> None:
+    #: request_timeout bounds both the client connection and each heatmap request:
+    #: the SDK's per-request default (1000 s) is too short for a cold start
+    #: (TensorRT engine build, ~1544 s measured) or for a request queued behind
+    #: max_concurrent - 1 others.
     async with AsyncClient(
-        timeout=3000,
+        models_base_url=svc,
+        timeout=request_timeout,
     ) as client:
         pending: set[asyncio.Task[str]] = set()
 
@@ -37,10 +49,11 @@ async def segment_epithel(
                 output_path = output_dir / Path(path).with_suffix(".tiff").name
 
                 task = client.slide.heatmap(
-                    "episeg-1",
+                    model,
                     slide_path=path,
                     tissue_mask_path=tissue_mask_path.as_posix(),
                     output_path=output_path.as_posix(),
+                    timeout=request_timeout,
                 )
                 pending.add(asyncio.create_task(task))
 
@@ -65,6 +78,10 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
 
     output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    #: Captured BEFORE the only_missing filter, because that is the completeness bar
+    #: for the upload at the end: on a resume, dataset holds only the missing slides,
+    #: but output_dir already holds the good masks from the earlier run.
+    total_slides = len(dataset)
     if config.only_missing:
         existing_masks = {p.name for p in output_dir.glob("*.tiff")}
         dataset = dataset[
@@ -76,17 +93,49 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
     tissue_masks_path = Path(
         mlflow.artifacts.download_artifacts(
             artifact_uri=config.dataset.mlflow_uris.tissue,
-            dst_path=config.project_path,
+            dst_path=config.dataset.project_path,
         )
     )
+    #: Pre-flight the service once, cheaply: if it is down, failing after downloading
+    #: tissue masks but before the first request would look identical to a hung run.
+    #: Ray Serve lists its deployments at /-/routes (there is no root /openapi.json).
+    try:
+        response = httpx.get(f"{config.svc}/-/routes", timeout=180)
+        response.raise_for_status()
+        routes = set(response.json())
+    except httpx.HTTPError as e:
+        raise SystemExit(
+            f"model service {config.svc} did not answer /-/routes: "
+            f"{type(e).__name__}: {e}"
+        ) from e
+    missing = {f"/{config.model}", "/heatmap-builder"} - routes
+    if missing:
+        raise SystemExit(
+            f"model service {config.svc} does not serve {sorted(missing)}; "
+            f"it has {sorted(routes)}"
+        )
+
     asyncio.run(
         segment_epithel(
             slides=dataset["slide_path"].tolist(),
             tissue_masks_dir=tissue_masks_path,
             output_dir=output_dir,
             max_concurrent=config.max_concurrent,
+            model=config.model,
+            svc=str(config.svc),
+            request_timeout=int(config.request_timeout),
         )
     )
+    #: Fail closed: per-slide errors only print and move on (see the task handlers
+    #: above), so a partially-segmented cohort would otherwise be uploaded as
+    #: `epithelium_masks` and silently consumed downstream. Count before uploading
+    #: and refuse a partial tree.
+    produced = len(list(output_dir.glob("*.tiff")))
+    if produced < total_slides:
+        raise SystemExit(
+            f"refusing to log a partial tree: {produced}/{total_slides} masks in "
+            f"{output_dir}. Re-run to resume (only_missing) and finish the rest."
+        )
     logger.log_artifacts(str(output_dir), config.mlflow_artifact_path)
 
 

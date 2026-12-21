@@ -3590,6 +3590,7 @@ name = "ulcerative-colitis-dysplasia"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "httpx" },
     { name = "hydra-core" },
     { name = "lightning" },
     { name = "mlflow" },
@@ -3622,6 +3623,7 @@ job = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx" },
     { name = "hydra-core" },
     { name = "lightning", specifier = ">=2.4.0" },
     { name = "mlflow", specifier = ">=3.10.1" },
