@@ -94,8 +94,9 @@ NOTES = {
     "shortcut": "No verdict: the pass limit of the shortcut test is open for the"
     " pathologists (protocol §13).",
     "breakdowns": "excluded_class takes any coverage > 0 of the classes the labels"
-    " exclude, lymphovascular_invasion too; the named tissues take the central half"
-    " fully inside one class. The aggregate is not the sum of the named rows.",
+    " exclude, lymphovascular_invasion too; a named tissue takes the tiles one of its"
+    " columns covers fully, over whatever area the tiling measured that column on."
+    " The aggregate is not the sum of the named rows.",
     "per_slide_median": "A slide enters the median at min_tiles_per_class original"
     " tiles of each class. A slide drawn twice by the bootstrap brings the same"
     " tiles twice, not new ones, so the limit is never counted on drawn tiles.",

@@ -32,9 +32,10 @@ strict_normal:
     columns: [dist_to_lesion_um]
     min: 500
 min_tiles_per_class: 50 # per-slide AUROC enters the median at >= this of each class
-# Breakdowns (§11): a class covering the central half fully, as inflammation
-# (§3), or the tiles the labels excluded by class. That aggregate takes any
-# coverage > 0 and lymphovascular_invasion too, so it is NOT the sum of the rows.
+# Breakdowns (§11): the tiles one of a tissue's columns covers fully, over the
+# area the tiling measured it on (this stage does not know which), or the tiles
+# the labels excluded by class. That aggregate takes any coverage > 0 and
+# lymphovascular_invasion too, so it is NOT the sum of the rows.
 tissues:
   inflammation: {columns: [inflammation]}
   carcinoma: {columns: [adenocarcinoma]}

@@ -34,7 +34,7 @@ def test_the_definitions_disagree_where_they_should() -> None:
         {"dist_to_lesion_um": 300.0},  # near, but no dysplasia in the tile
         {"dist_to_lesion_um": 0.0, "lg_full": 0.1},  # LG in the outer ring
         {"dist_to_lesion_um": 0.0, "hg_full": 0.1},  # HG in the outer ring
-        {"normal": 0.5},  # far, but the central half is not all normal
+        {"normal": 0.5},  # far, but not all normal
     )
     sets = normal_sets(tiles, "normal", STRICT)
     assert sets.index.equals(tiles.index)
