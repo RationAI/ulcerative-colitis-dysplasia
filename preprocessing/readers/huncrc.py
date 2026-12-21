@@ -41,7 +41,8 @@ def create_dataset(config: DictConfig) -> tuple[pd.DataFrame, list[str]]:
     """Build the dataset for the HunCRC cohort.
 
     Returns (dataset_df indexed by slide_id with [case_id, slide_path,
-    annot_path], missing slides) -- same contract as the other readers.
+    annot_path, grade, n_polygons, category, polyp_type, stratum], missing
+    slides) -- same contract as the other readers. Excluded slides are dropped.
     """
     pattern = re.compile(config.dataset.regex_pattern)
 
@@ -88,12 +89,20 @@ def create_dataset(config: DictConfig) -> tuple[pd.DataFrame, list[str]]:
         Path(config.dataset.data_path) / "slide_level_annotations.csv", dtype=str
     )
     cats["slideID"] = cats["slideID"].str.zfill(3)
-    dataset_df["category"] = dataset_df.index.map(cats.set_index("slideID")["CATEGORY"])
+    cats = cats.set_index("slideID")
+    dataset_df["category"] = dataset_df.index.map(cats["CATEGORY"])
+    dataset_df["polyp_type"] = dataset_df.index.map(cats["Polyp type"])
     dataset_df["stratum"] = [
         slide_stratum(category, grade)
         for category, grade in zip(
             dataset_df["category"], dataset_df["grade"], strict=True
         )
     ]
+
+    #: Slides with conflicting labels are left out of every split (IBD-A-46);
+    #: the reasons are listed next to excluded_slides in raw.yaml.
+    excluded = dataset_df.index.isin(list(config.dataset.excluded_slides))
+    print(f"[create_dataset] excluding {sorted(dataset_df.index[excluded])}")
+    dataset_df = dataset_df[~excluded]
 
     return dataset_df, missing_slides

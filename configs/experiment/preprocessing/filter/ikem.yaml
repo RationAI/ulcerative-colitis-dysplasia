@@ -1,0 +1,9 @@
+# @package _global_
+
+#: Sections sit in columns and one column is annotated.
+section_rule: annotated_column
+
+#: dist_to_lesion_um is measured to these.
+lesion_classes:
+  - lowgrade_dysplasia
+  - highgrade_dysplasia
