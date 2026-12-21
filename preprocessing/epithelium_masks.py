@@ -98,15 +98,22 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
     )
     #: Pre-flight the service once, cheaply: if it is down, failing after downloading
     #: tissue masks but before the first request would look identical to a hung run.
+    #: Ray Serve lists its deployments at /-/routes (there is no root /openapi.json).
     try:
-        httpx.get(
-            f"{config.svc}/openapi.json", timeout=180, follow_redirects=True
-        ).raise_for_status()
+        response = httpx.get(f"{config.svc}/-/routes", timeout=180)
+        response.raise_for_status()
+        routes = set(response.json())
     except httpx.HTTPError as e:
         raise SystemExit(
-            f"model service {config.svc} did not answer /openapi.json: "
+            f"model service {config.svc} did not answer /-/routes: "
             f"{type(e).__name__}: {e}"
         ) from e
+    missing = {f"/{config.model}", "/heatmap-builder"} - routes
+    if missing:
+        raise SystemExit(
+            f"model service {config.svc} does not serve {sorted(missing)}; "
+            f"it has {sorted(routes)}"
+        )
 
     asyncio.run(
         segment_epithel(
