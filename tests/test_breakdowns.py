@@ -4,7 +4,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from postprocessing.breakdowns import category_groups, group_rates, shortcut_groups
+from postprocessing.breakdowns import (
+    category_groups,
+    group_rates,
+    positive_on_safe_categories,
+    shortcut_groups,
+)
 
 
 CLASSES = pd.Series({"p": "positive", "s": "safe", "x": "excluded", "u": "unlabelled"})
@@ -121,3 +126,26 @@ def test_a_category_named_all_or_a_tissue_named_all_tiles_is_refused() -> None:
             CLASSES,
             CATEGORIES.replace("CRC", "all"),
         )
+
+
+def test_dysplasia_on_a_safe_category_is_listed_not_filtered() -> None:
+    slides = pd.Series(["n1", "n1", "n2", "a1", "n3", "n0"])
+    labels = pd.Series([1, 1, 0, 1, -1, 1])
+    categories = pd.Series(
+        {
+            "n0": "negative",
+            "n1": "non_neoplastic_lesion",
+            "n2": "negative",
+            "a1": "adenoma",
+            "n3": "negative",
+        }
+    )
+    table = positive_on_safe_categories(
+        slides, labels, categories, ["negative", "non_neoplastic_lesion"]
+    )
+    # a1 is adenoma, n2 has no dysplasia, n3 only an excluded tile
+    assert table.to_dict("index") == {
+        "n0": {"category": "negative", "n_pos": 1},
+        "n1": {"category": "non_neoplastic_lesion", "n_pos": 2},
+    }
+    assert table.index.tolist() == ["n0", "n1"]  # by name, not by count

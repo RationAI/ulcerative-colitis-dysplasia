@@ -21,10 +21,12 @@ negative.
   safe category with dysplasia is a finding, not something to filter away.
 """
 
+from collections.abc import Iterable
+
 import numpy as np
 import pandas as pd
 
-from ml.data.datasets.labels import NEGATIVE
+from ml.data.datasets.labels import NEGATIVE, POSITIVE
 
 
 #: the slide classes of the main result, the only ones §11 reads
@@ -110,3 +112,25 @@ def category_groups(
         },
         index=tissues.index,
     )
+
+
+def positive_on_safe_categories(
+    slides: pd.Series,
+    labels: pd.Series,
+    categories: pd.Series,
+    safe_categories: Iterable[str],
+) -> pd.DataFrame:
+    """The slides of a safe category with tiles labelled dysplasia, and how many.
+
+    ``slides`` and ``labels`` give the slide name and label of every tile,
+    ``categories`` the category of every slide name. Such a slide is a
+    positive slide of the main result; it is listed because dysplasia in a
+    safe category is a finding to look at, never something to filter away.
+    """
+    n_pos = slides[labels == POSITIVE].value_counts()
+    category = n_pos.index.map(categories)
+    safe = category.isin(list(safe_categories))
+    return pd.DataFrame(
+        {"category": category[safe], "n_pos": n_pos[safe].to_numpy()},
+        index=pd.Index(n_pos.index[safe], name="slide"),
+    ).sort_index()
