@@ -24,7 +24,11 @@ from shapely.geometry.base import BaseGeometry
 
 QC_BLUR_MEAN_COLUMN = "mean_coverage(Piqe)"
 QC_ARTIFACTS_MEAN_COLUMN = "mean_coverage(ResidualArtifactsAndCoverage)"
-QC_SUBFOLDERS = {"blur": "blur_per_pixel", "artifacts": "artifacts_per_pixel"}
+#: Per-pixel QC masks in the QC service's output layout (#35).
+QC_SUBFOLDERS = {
+    "blur": "Piqe/blur_score_per_pixel",
+    "artifacts": "ResidualArtifactsAndCoverage/artifacts_per_pixel",
+}
 
 
 def qc_key(name: str) -> str:
@@ -113,6 +117,7 @@ def class_coverages(
     target_groups: list[str],
     class_names: dict[str, str],
     full_tile_classes: set[str],
+    full_tile_also: set[str],
     tile_extent: int,
 ) -> dict[str, float]:
     """Fraction of the tile covered by each class, plus ``annotation``.
@@ -120,8 +125,10 @@ def class_coverages(
     Lesion classes are measured on the central half of the tile (the region that
     decides a positive label). Classes in ``full_tile_classes`` (normal,
     inflammation) are measured on the whole tile, because a negative tile must be
-    negative everywhere the model sees. ``annotation`` is the whole-tile coverage of
-    all classes together.
+    negative everywhere the model sees. Classes in ``full_tile_also`` (output names)
+    additionally get a ``<name>_full`` column with their whole-tile coverage.
+    ``annotation`` is the sum of the whole-tile coverages of all classes (not their
+    union), so it can exceed 1 where classes overlap.
     """
     tile_area = float(tile_extent * tile_extent)
     x, y = coord
@@ -136,6 +143,8 @@ def class_coverages(
             coverages[name] = poly.area / tile_area
         else:
             coverages[name] = poly.intersection(half).area / half_area
+        if name in full_tile_also:
+            coverages[f"{name}_full"] = poly.area / tile_area
     coverages["annotation"] = sum(p.area for p in class_polys) / tile_area
     return coverages
 
@@ -145,6 +154,7 @@ def tile(
     target_groups: list[str],
     class_names: dict[str, str],
     full_tile_classes: set[str],
+    full_tile_also: set[str],
 ) -> list[dict[str, Any]]:
     coords_gen = grid_tiles(
         slide_extent=(row["extent_x"], row["extent_y"]),
@@ -190,6 +200,7 @@ def tile(
                     target_groups,
                     class_names,
                     full_tile_classes,
+                    full_tile_also,
                     tile_extent,
                 ),
             }
@@ -247,12 +258,14 @@ def tiling(
     target_groups: list[str],
     class_names: dict[str, str],
     full_tile_classes: set[str],
+    full_tile_also: set[str],
 ) -> tuple[ray.data.Dataset, ray.data.Dataset]:
     qc_df = pd.read_csv(
         qc_folder / "qc_metrics.csv", index_col="slide_name", dtype={"slide_name": str}
     )
     qc_df.index = qc_df.index.map(qc_key)
     class_columns = [class_names.get(label, label) for label in target_groups]
+    class_columns += [f"{n}_full" for n in class_columns if n in full_tile_also]
 
     paths = df["slide_path"].tolist()
 
@@ -273,7 +286,7 @@ def tiling(
         )
         .flat_map(
             tile,
-            fn_args=(target_groups, class_names, full_tile_classes),
+            fn_args=(target_groups, class_names, full_tile_classes, full_tile_also),
         )
         .repartition(target_num_rows_per_block=4096)
         .with_column(
@@ -356,6 +369,7 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             target_groups=list(config.dataset.target_groups),
             class_names=dict(config.dataset.get("class_names") or {}),
             full_tile_classes=set(config.full_tile_classes),
+            full_tile_also=set(config.full_tile_also),
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
