@@ -87,12 +87,9 @@ def test_categories_come_from_the_main_slides_and_all_takes_them_together() -> N
     assert groups.index.equals(joined.index)
     # CRC and negative are only on the excluded and the unlabelled slide
     assert list(groups) == [
-        ("adenoma", "normal"),
-        ("adenoma", "inflammation"),
-        ("non_neoplastic_lesion", "normal"),
-        ("non_neoplastic_lesion", "inflammation"),
-        ("all", "normal"),
-        ("all", "inflammation"),
+        (category, tissue)
+        for category in ("adenoma", "non_neoplastic_lesion", "all")
+        for tissue in ("normal", "inflammation", "all_tiles")
     ]
     assert groups[("adenoma", "inflammation")].tolist() == [0, 0, 1, 0, 0, 0, 0, 0]
     assert groups[("all", "inflammation")].tolist() == [0, 0, 1, 0, 1, 1, 0, 0]
@@ -100,8 +97,23 @@ def test_categories_come_from_the_main_slides_and_all_takes_them_together() -> N
     assert rates.loc[("all", "normal"), "n_tiles"] == 3  # not x and u
 
 
-def test_a_category_named_all_is_refused() -> None:
+def test_all_tiles_of_a_category_keep_its_dysplasia() -> None:
     joined = _joined()
+    groups = category_groups(joined[["normal"]], joined["slide"], CLASSES, CATEGORIES)
+    # p is adenoma with a dysplasia tile; nothing filters it out of all_tiles
+    assert groups[("adenoma", "all_tiles")].tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
+    assert groups[("all", "all_tiles")].tolist() == [1, 1, 1, 1, 1, 1, 0, 0]
+
+
+def test_a_category_named_all_or_a_tissue_named_all_tiles_is_refused() -> None:
+    joined = _joined()
+    with pytest.raises(ValueError, match="cannot be named 'all_tiles'"):
+        category_groups(
+            joined[["normal"]].rename(columns={"normal": "all_tiles"}),
+            joined["slide"],
+            CLASSES,
+            CATEGORIES,
+        )
     with pytest.raises(ValueError, match="cannot be named 'all'"):
         category_groups(
             joined[["normal"]],

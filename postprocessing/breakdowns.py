@@ -14,9 +14,11 @@ negative.
   the pathologists (protocol §13).
 - §11 breakdowns: slide category x tissue, on the slides of the main result
   only (positive and safe); excluded and unlabelled slides have their own
-  tables. The category ``all`` takes every slide of the main result, so
-  inflammation anywhere is one row and the tiles of non-neoplastic-lesion
-  slides another (protocol §11 names both).
+  tables. The category ``all`` takes every slide of the main result and the
+  tissue ``all_tiles`` every tile of a category, unfiltered: so inflammation
+  anywhere is one row and the tiles of non-neoplastic-lesion slides another
+  (protocol §11 names both). ``all_tiles`` keeps dysplasia on purpose: a
+  safe category with dysplasia is a finding, not something to filter away.
 """
 
 import numpy as np
@@ -29,6 +31,8 @@ from ml.data.datasets.labels import NEGATIVE
 MAIN = ("positive", "safe")
 #: the category of every slide of the main result together
 ALL = "all"
+#: the tissue of every tile of a category, unfiltered
+ALL_TILES = "all_tiles"
 
 
 def group_rates(joined: pd.DataFrame, groups: pd.DataFrame) -> pd.DataFrame:
@@ -85,22 +89,24 @@ def category_groups(
     ``slides`` the slide name of each of those tiles. ``classes`` maps a slide
     name to its class (``slide_classes``) and ``categories`` to its category.
     Only the categories that occur on a positive or safe slide get columns,
-    and ``all`` takes them together.
+    and ``all`` takes them together; every category also gets ``all_tiles``.
 
     Raises:
-        ValueError: If a slide category is named ``all``.
+        ValueError: If a slide category is named ``all`` or a tissue ``all_tiles``.
     """
     if ALL in set(categories):
         raise ValueError(f"a slide category cannot be named {ALL!r}")
+    if ALL_TILES in tissues:
+        raise ValueError(f"a tissue cannot be named {ALL_TILES!r}")
     main = slides.map(classes).isin(MAIN)
     category = slides.map(categories).where(main)
     members = {c: category == c for c in sorted(category.dropna().unique())}
     members[ALL] = main
     return pd.DataFrame(
         {
-            (c, tissue): tissues[tissue] & member
+            (c, tissue): tissues[tissue] & member if tissue != ALL_TILES else member
             for c, member in members.items()
-            for tissue in tissues
+            for tissue in [*tissues, ALL_TILES]
         },
         index=tissues.index,
     )
