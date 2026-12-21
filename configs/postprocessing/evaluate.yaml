@@ -1,6 +1,6 @@
 # @package _global_
-# Tile, grade and slide metrics of the fold models on one split
-# (postprocessing/evaluate.py). Nothing here is chosen on the evaluated data.
+# Tile, grade and slide metrics, the within-slide metric, the shortcut test
+# and the breakdowns of the fold models on one split (postprocessing/evaluate.py). Nothing here is chosen on the evaluated data.
 defaults:
   - /dataset@dataset: huncrc/embedded/mpp049
   - /labels@labels: huncrc
@@ -21,12 +21,34 @@ grades: # coverage columns per grade; a tile counts by the positive label rule
   HG: [highgrade_dysplasia]
   LG+HG: [lowgrade_dysplasia, highgrade_dysplasia]
 include_excluded: true # slide scores over every tile of a slide, as B-E
+# Within-slide metric (§4) and shortcut test (§5). Every strict definition is
+# computed and none is primary: that decision is open. Each narrows normal.
+normal: normal # coverage column; normal = it covers its region fully
+strict_normal:
+  strict_full_tile: # (a) no LG/HG anywhere in the tile
+    columns: ??? # full-tile LG/HG columns; preprocessing does not write them yet
+    max: 0
+  strict_distance: # (b) edge-to-edge distance to the nearest lesion tile
+    columns: [dist_to_lesion_um]
+    min: 500
+min_tiles_per_class: 50 # per-slide AUROC enters the median at >= this of each class
+# Breakdowns (§11): a class covering the central half fully, as inflammation
+# (§3), or the tiles the labels excluded by class. That aggregate takes any
+# coverage > 0 and lymphovascular_invasion too, so it is NOT the sum of the rows.
+tissues:
+  inflammation: {columns: [inflammation]}
+  carcinoma: {columns: [adenocarcinoma]}
+  suspicious_for_invasion: {columns: [suspicious_for_invasion]}
+  necrosis: {columns: [tumor_necrosis]}
+  artifact: {columns: [artifact]}
+  resection_edge: {columns: [resection_edge]}
+  excluded_class: {reason: excluded_class}
 n_resamples: 1000 # protocol: percentile bootstrap, 1000 resamples
 bootstrap_seed: ???
 
 metadata:
   run_name: "Evaluation ${embedding_model} ${split}"
-  description: "Tile, grade and slide metrics of the fold models on ${split}"
+  description: "Tile, grade, slide and within-slide metrics of the fold models on ${split}"
   hyperparams:
     split: ${split}
     embedding_model: ${embedding_model}
@@ -35,5 +57,9 @@ metadata:
     thresholds_run: ${thresholds_run}
     specificities: ${specificities}
     include_excluded: ${include_excluded}
+    normal: ${normal}
+    strict_normal: ${strict_normal}
+    min_tiles_per_class: ${min_tiles_per_class}
+    tissues: ${tissues}
     n_resamples: ${n_resamples}
     bootstrap_seed: ${bootstrap_seed}

@@ -4,8 +4,12 @@
 whose name happens to start like an averageable one would be averaged
 silently. This test lists every metric the evaluation stage produces and
 says for each whether it may be averaged. A new metric fails it until
-someone decides.
+someone decides. ``test_evaluate`` holds every table, bootstrap key and
+averaged MLflow metric of a real run against the same lists, so a name the
+stage makes up itself fails too.
 """
+
+import re
 
 import numpy as np
 import pandas as pd
@@ -26,7 +30,7 @@ from postprocessing.within_slide import median_auroc, pooled_metrics, slide_auro
 AVERAGEABLE = {
     # prevalence-free
     "auroc": True,
-    "sensitivity_at_spec_0.9": True,
+    "sensitivity_at_spec_<s>": True,
     "specificity_at_threshold": True,
     "auroc_slide_median": True,
     "fraction_above_threshold": True,
@@ -36,7 +40,7 @@ AVERAGEABLE = {
     "f1": False,
     "f1_all_dysplasia": False,
     # belong to their fold and its dtype
-    "threshold_at_spec_0.9": False,
+    "threshold_at_spec_<s>": False,
     "score_dtype": False,
     "prediction_dtype": False,
     # the fold models' scores are on no common scale
@@ -58,6 +62,25 @@ AVERAGEABLE = {
     "frac_above_thr": False,
     "max": False,
 }
+
+
+#: the columns the stage writes that are no metric: names, bookkeeping, and
+#: the one count the stage computes itself; none of them is ever averaged
+STAGE_COLUMNS = {
+    *("Unnamed: 0", "Unnamed: 1", "fold", "definition", "group", "category"),
+    *("tissue", "grade", "aggregation", "slide_class", "rule"),
+    *("topic", "note", "uri", "file", "sha256", "threshold", "applied", "dtype"),
+    *("estimate", "low", "high", "n_valid", "n_resamples"),
+    *("n_positive", "n_safe", "n_other"),
+    "n_tiles_in_several_grades",
+}
+#: MLflow names that show a metric under another name
+ALIASES = {"auroc_vs_safe_negatives": "auroc"}
+
+
+def canonical(key: str) -> str:
+    """``key`` with its specificity replaced by ``<s>``, as AVERAGEABLE spells it."""
+    return re.sub(r"_at_spec_.+$", "_at_spec_<s>", key)
 
 
 def _joined() -> pd.DataFrame:
@@ -94,7 +117,7 @@ def _produced() -> set[str]:
         dict.fromkeys(scores),
         dict.fromkeys(group_rates(joined, joined[["normal"]])),
     ]
-    return {key for metrics in keys for key in metrics}
+    return {canonical(key) for metrics in keys for key in metrics}
 
 
 def test_every_metric_of_the_stage_has_a_decision() -> None:
@@ -110,3 +133,8 @@ def test_the_prefixes_average_exactly_the_metrics_decided_so() -> None:
         if key.startswith(AVERAGEABLE_PREFIXES) != expected
     }
     assert wrong == {}
+
+
+def test_no_stage_column_is_a_metric_or_averaged() -> None:
+    assert STAGE_COLUMNS & AVERAGEABLE.keys() == set()
+    assert {c for c in STAGE_COLUMNS if c.startswith(AVERAGEABLE_PREFIXES)} == set()
