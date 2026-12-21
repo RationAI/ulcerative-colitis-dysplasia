@@ -4,6 +4,9 @@ mpp: ???
 tile_extent: ???
 stride: ???
 tissue_threshold: 0.5
+#: Measured on the whole tile (a negative tile must be negative everywhere);
+#: every other class on the central half. Classes a cohort lacks are ignored.
+full_tile_classes: [normal, inflammation]
 mlflow_artifact_path: tiling
 row_per_file: 50_000
 

@@ -3,7 +3,7 @@
 output_dir: ${dataset.project_path}/tile_masks
 max_concurrent: 5
 level: 3
-percentage_cols: ["epithelium", "blur", "artifacts", "LG Dysplasia", "HG Dysplasia"]
+percentage_cols: ["epithelium", "blur", "artifacts", "lowgrade_dysplasia", "highgrade_dysplasia"]
 mlflow_artifact_path: "tile_masks"
 
 metadata:
