@@ -122,7 +122,11 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
         #: Move the partial run out of the way (recoverable under "Deleted")
         #: so only the complete rerun stays visible in MLflow.
         logger.experiment.delete_run(logger.run_id)
-        return
+        #: Exit non-zero so schedulers (pipeline-runner) see the step as
+        #: incomplete instead of successful; a rerun resumes the rest.
+        raise SystemExit(
+            f"QC incomplete: {len(missing)} of {len(all_slides)} slides missing"
+        )
 
     #: Every slide finished — log the complete output as one MLflow run.
     logger.log_artifacts(str(output_path), "qc_output")

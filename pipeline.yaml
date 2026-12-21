@@ -1,0 +1,113 @@
+# Pipeline definition for pipeline-runner (`prun`).
+# Describes the preprocessing steps, their order (through `inputs`) and what each
+# step produces, so the whole pipeline can be run with one command:
+#   prun run https://github.com/RationAI/ulcerative-colitis-dysplasia@pipeline-runner -p ikem
+# Schema v0 is unstable: it covers exactly what the ikem cohort needs.
+schema: rationai.pipeline/v0
+project:
+  name: ulcerative-colitis-dysplasia
+  short: ucd
+  repo: https://github.com/RationAI/ulcerative-colitis-dysplasia.git
+
+defaults:
+  image: cerit.io/rationai/base:3.0.0-cuda
+  resources: {cpu: 8, memory: 16Gi, shm: 16Gi}
+  storage: [secure.DATA, secure.PROJECTS]
+  setup: ["uv sync --frozen"]
+  command: "uv run python -m preprocessing.{{step}}"
+  #: Lowest dataset level: every upstream URI is injected by the runner, so no
+  #: stale hand-written URI can be inherited.
+  args: ["+dataset={{profile}}/raw"]
+
+profiles:
+  ikem:
+    mlflow:
+      tracking_uri: http://mlflow-s3.rationai-mlflow
+      experiment: Ulcerative Colitis Dysplasia - Pipeline Runner  # exp 91
+    run_root: /mnt/projects/inflammatory_bowel_disease/ulcerative_colitis_dysplasia/ikem/pipeline_runs
+    axes:
+      mpp:
+        - {id: mpp052, mpp: 0.52, tile_extent: 224}
+        - {id: mpp155, mpp: 1.55, tile_extent: 224}
+      model:
+        - {id: virchow2}
+        - {id: prov-gigapath}
+    exclude:
+      #: prov-gigapath is trained at ~0.5 mpp only
+      embeddings: [{mpp: mpp155, model: prov-gigapath}]
+
+steps:
+  create_dataset:
+    storage: [secure.DATA]
+    outputs: {dataset: dataset.csv}
+
+  split_dataset:
+    args: ["+experiment/preprocessing/split={{profile}}"]
+    resources: {cpu: 2, memory: 4Gi, shm: null}
+    storage: [secure.DATA]
+    inputs: {dataset.mlflow_uris.dataset: create_dataset.dataset}
+    outputs:
+      splits: {train: train.csv, test_preliminary: test_preliminary.csv, test_final: test_final.csv}
+
+  quality_control:
+    inputs: {dataset.mlflow_uris.dataset: create_dataset.dataset}
+    isolate: [output_dir]
+    resumable: true          # skips slides already in qc_metrics.csv
+    max_attempts: 4
+    outputs: {qc: qc_output}  # hard-coded in quality_control.py
+
+  tissue_masks:
+    inputs: {dataset.mlflow_uris.dataset: create_dataset.dataset}
+    isolate: [output_dir]
+    outputs: {tissue: "${mlflow_artifact_path}"}
+
+  epithelium_masks:
+    #: Tissue masks are downloaded to dataset.project_path and their paths are sent
+    #: to the episeg service, so this must be service-visible and OUTSIDE output_dir
+    #: (output_dir is uploaded recursively).
+    args: ["++dataset.project_path={{run_dir}}/_downloads/{{cell_id}}"]
+    inputs:
+      dataset.mlflow_uris.dataset: create_dataset.dataset
+      dataset.mlflow_uris.tissue: tissue_masks.tissue
+    isolate: [output_dir]
+    resumable: true          # only_missing=true + refuses partial trees
+    max_attempts: 4
+    outputs: {epithelium: "${mlflow_artifact_path}"}
+
+  downscale_epithelium:
+    inputs: {dataset.mlflow_uris.epithelium: epithelium_masks.epithelium}
+    isolate: [output_dir]
+    outputs: {epithelium_downscaled: "${mlflow_artifact_path}"}
+
+  tiling:
+    matrix: [mpp]
+    args: ["+experiment/preprocessing/tiling/{{profile}}={{mpp}}"]
+    inputs:
+      dataset.mlflow_uris.qc: quality_control.qc
+      dataset.mlflow_uris.tissue: tissue_masks.tissue
+      dataset.mlflow_uris.epithelium: epithelium_masks.epithelium
+      dataset.mlflow_uris.splits: split_dataset.splits
+    outputs: &splits
+      out:
+        train: "${mlflow_artifact_path}/train"
+        test_preliminary: "${mlflow_artifact_path}/test_preliminary"
+        test_final: "${mlflow_artifact_path}/test_final"
+
+  filter_tiles:
+    matrix: [mpp]
+    #: dataset.mpp / tile_extent are only used by metadata.run_name
+    args:
+      - "+experiment/preprocessing/filter={{profile}}"
+      - "++dataset.mpp={{mpp.mpp}}"
+      - "++dataset.tile_extent={{mpp.tile_extent}}"
+    inputs: {dataset.mlflow_uris.tiling: tiling.out}
+    outputs: *splits
+
+  embeddings:
+    matrix: [mpp, model]
+    args:
+      - "+experiment/preprocessing/embeddings={{model}}"
+      - "++dataset.mpp={{mpp.mpp}}"
+    inputs: {dataset.mlflow_uris.tiling_filtered: filter_tiles.out}  # binds on mpp
+    outputs: *splits
+    publish: {out: "dataset.mlflow_uris.embeddings.{{model}}"}
