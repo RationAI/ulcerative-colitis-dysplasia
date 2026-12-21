@@ -1,0 +1,21 @@
+# @package _global_
+
+# IBD-45 -- HunCRC tile selection. filter_tiles drops tiles we cannot trust;
+# training decides what the kept tiles mean.
+
+#: The annotated section is fully annotated (normal included), so it is the
+#: tiles with annotation > 0.
+section_rule: annotated_tiles
+
+#: Slides of this category are normal throughout: all sections are kept.
+negative_slide_category: negative
+
+#: dist_to_lesion_um is measured to these (LG / HG and the never-negative
+#: classes, IBD-A-46).
+lesion_classes:
+  - lowgrade_dysplasia
+  - highgrade_dysplasia
+  - adenocarcinoma
+  - suspicious_for_invasion
+  - lymphovascular_invasion
+  - tumor_necrosis

@@ -24,6 +24,7 @@ dependencies = [
     "openpyxl",
     "omegaconf",
     "shapely",
+    "scipy",
     "rationai-sdk>=0.1.0",
     "rationai-masks",
     "rationai-mlkit",

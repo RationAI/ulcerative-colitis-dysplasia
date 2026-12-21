@@ -1,13 +1,19 @@
 # @package _global_
 
-splits:
+#: Shared split defaults; cohort configs (experiment/preprocessing/split/*)
+#: override only what differs (stratify_column, keep_test_sets).
+ratios:
   train: 0.7
   test_preliminary: 0.15
   test_final: 0.15
-
 n_folds: 5
 random_state: 42
+#: rank order for deriving the case label = highest stratum within the case
+stratify_order: [negative, non_neoplastic_lesion, other_positive, LG, HG]
+#: non-empty -> keep those test sets verbatim and redraw only the folds
+keep_test_sets: {}
 
 metadata:
   run_name: "✂️ Dataset splitting"
   description: Dataset splitting for dysplasia project.
+  hyperparams: ${ratios}
