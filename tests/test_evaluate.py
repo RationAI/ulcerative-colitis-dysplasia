@@ -48,8 +48,8 @@ SCORE = {
     "unl": 0.5,
     "crc": 0.99,
 }
-#: the strict normal columns and limits of every run here (the full-tile
-#: columns do not exist upstream yet, so their names are made up)
+#: the strict normal columns and limits of every run here (the names of the
+#: full-tile columns are made up)
 STRICT = (
     "strict_normal.strict_full_tile.columns=[lg_full,hg_full]",
     "strict_normal.strict_distance.min=2000",
@@ -205,7 +205,7 @@ def test_the_run_inputs_of_the_stage_have_no_default() -> None:
     ):
         assert OmegaConf.is_missing(config, key), key
     assert config.n_resamples == 1000
-    # 4b: (a) waits for preprocessing's full-tile columns; (b) as approved
+    # 4b: (a) has no default columns; (b) as approved
     assert OmegaConf.is_missing(config.strict_normal.strict_full_tile, "columns")
     assert config.strict_normal.strict_full_tile.max == 0
     assert dict(config.strict_normal.strict_distance) == {

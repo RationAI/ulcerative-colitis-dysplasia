@@ -15,7 +15,7 @@ from postprocessing.tile_sets import (
 )
 
 
-#: the full-tile columns do not exist yet, so their names are made up here
+#: the names of the full-tile columns are made up here
 STRICT = {
     "strict_full_tile": StrictRule(columns=("lg_full", "hg_full"), max=0),
     "strict_distance": StrictRule(columns=("dist_to_lesion_um",), min=500),

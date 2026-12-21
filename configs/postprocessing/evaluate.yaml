@@ -26,7 +26,7 @@ include_excluded: true # slide scores over every tile of a slide, as B-E
 normal: normal # coverage column; normal = it covers its region fully
 strict_normal:
   strict_full_tile: # (a) no LG/HG anywhere in the tile
-    columns: ??? # full-tile LG/HG columns; preprocessing does not write them yet
+    columns: ??? # LG/HG coverage columns measured over the whole tile
     max: 0
   strict_distance: # (b) edge-to-edge distance to the nearest lesion tile
     columns: [dist_to_lesion_um]
