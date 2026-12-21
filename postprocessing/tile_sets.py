@@ -9,10 +9,12 @@ preprocessing; nothing here assumes it, and the rule texts name the columns.
 
 - ``normal``: the normal column covers its region fully (``FULLY_INSIDE``).
 - A strict normal definition is a normal tile that also meets a
-  ``StrictRule``: e.g. no LG/HG in a full-tile column, a full-tile normal
-  column at 1, or a distance to the lesion. Every strict set is a subset of
-  ``normal``, so its smaller n is expected. All of them are computed and none
-  is the primary one: that decision is open.
+  ``StrictRule``: no LG/HG in full-tile columns (a), or a distance to the
+  lesion (b). A normal column at 1 cannot stand in for (a): the classes are
+  covered independently and can overlap, so normal at 1 does not exclude
+  LG/HG. Every strict set is a subset of ``normal``, so its smaller n is
+  expected. All of them are computed and none is the primary one: that
+  decision is open.
 - ``dist_to_lesion_um`` (IBD-45) is the edge-to-edge distance to the nearest
   tile with a lesion: 0 on such a tile, inf on a slide without a lesion. It is
   quantised by tiles, not continuous, and shorter than the distance to the

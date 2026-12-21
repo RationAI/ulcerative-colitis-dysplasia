@@ -86,15 +86,12 @@ def test_an_infinite_distance_passes_a_min_and_fails_a_max() -> None:
     assert not normal_sets(tiles, "normal", near)["near"].any()
 
 
-def test_strict_full_tile_can_switch_to_a_full_tile_normal_column() -> None:
-    # the other way to write definition (a), in config only
-    rule = {"strict_full_tile": StrictRule(columns=("normal_full",), min=0.999999999)}
-    tiles = _tiles(
-        {"normal_full": 1.0}, {"normal_full": 1 - 1e-12}, {"normal_full": 0.9}
-    )
-    assert normal_sets(tiles, "normal", rule)["strict_full_tile"].tolist() == [1, 1, 0]
-    text = normal_rules("normal", rule)["strict_full_tile"]
-    assert text.endswith("normal_full >= 0.999999999")  # not rounded to 1
+def test_a_fractional_limit_is_neither_rounded_nor_loosened() -> None:
+    rule = {"close_to_one": StrictRule(columns=("score",), min=0.999999999)}
+    tiles = _tiles({"score": 1.0}, {"score": 1 - 1e-12}, {"score": 0.9})
+    assert normal_sets(tiles, "normal", rule)["close_to_one"].tolist() == [1, 1, 0]
+    text = normal_rules("normal", rule)["close_to_one"]
+    assert text.endswith("score >= 0.999999999")  # not rounded to 1
 
 
 def test_the_rule_names_the_definition_and_shows_it_narrows_normal() -> None:
