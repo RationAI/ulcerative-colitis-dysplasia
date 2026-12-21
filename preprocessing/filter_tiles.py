@@ -1,34 +1,55 @@
+"""Tile filtering (IBD-45).
+
+``filter_tiles`` drops only tiles we cannot trust and adds
+``dist_to_lesion_um``; training decides what the kept tiles mean (labels come
+from the class coverages, the slide ``category`` and the distance).
+
+Cohort policy (``+experiment/preprocessing/filter=<cohort>``):
+
+- ``section_rule``: which tiles belong to the annotated section
+  - ``annotated_column`` (IKEM): the x-column of tissue sections that carries
+    annotations (pathologists annotate one column of serial sections)
+  - ``annotated_tiles`` (HunCRC): tiles with ``annotation > 0`` (the annotated
+    section is fully annotated, ``normal`` included)
+- ``negative_slide_category``: slides of this ``category`` are normal
+  throughout, so all their tiles are kept
+- ``lesion_classes``: classes that ``dist_to_lesion_um`` is measured to
+"""
+
 import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import hydra
 import mlflow
+import numpy as np
 import pandas as pd
 import ray
 from omegaconf import DictConfig
 from rationai.mlkit import autolog, with_cli_args
 from rationai.mlkit.lightning.loggers import MLFlowLogger
+from scipy.ndimage import binary_dilation, distance_transform_edt
 
 
-def mark_slide_origin(group: pd.DataFrame) -> pd.DataFrame:
-    """Add a ``from_negative_slide`` flag marking tiles from purely negative slides.
+@dataclass
+class FilterPolicy:
+    """Cohort filter policy (see the module docstring)."""
 
-    A slide is treated as purely negative when its total annotation coverage is
-    zero. All tiles from such a slide keep ``from_negative_slide = True``;
-    tiles from slides that carry any annotation get ``from_negative_slide =
-    False``.
+    section_rule: str = "annotated_column"
+    negative_slide_category: str | None = None
+    lesion_classes: list[str] = field(default_factory=list)
 
-    Args:
-        group: A Pandas DataFrame containing all tiles for a specific
-            ``slide_id``. Must include an ``annotation`` column.
-
-    Returns:
-        A copy of ``group`` with the new ``from_negative_slide`` boolean column.
-    """
-    from_negative_slide = float(group["annotation"].sum()) == 0.0
-    group = group.copy()
-    group["from_negative_slide"] = from_negative_slide
-    return group
+    @classmethod
+    def from_config(cls, config: DictConfig) -> "FilterPolicy":
+        policy = cls(
+            section_rule=config.get("section_rule", "annotated_column"),
+            negative_slide_category=config.get("negative_slide_category"),
+            lesion_classes=list(config.get("lesion_classes") or []),
+        )
+        if policy.section_rule not in ("annotated_column", "annotated_tiles"):
+            raise ValueError(f"unknown section_rule {policy.section_rule!r}")
+        return policy
 
 
 def filter_slide_tiles_annotated_column(group: pd.DataFrame) -> pd.DataFrame:
@@ -51,20 +72,18 @@ def filter_slide_tiles_annotated_column(group: pd.DataFrame) -> pd.DataFrame:
        of the maximum observed gap).
     3. If annotations exist, the function identifies which cluster(s) they fall
        into.
-    4. If annotations span more than one cluster, a warning is logged.
-    5. Only tiles belonging to the annotated cluster are returned.
+    4. Only tiles belonging to the annotated cluster are returned.
 
     Args:
         group: A Pandas DataFrame containing all tiles for a specific
-            ``slide_id``. Must include ``x``, ``annotation``, and ``slide_id``
-            columns.
+            ``slide_id``. Must include ``x`` and ``annotation`` columns.
 
     Returns:
         A DataFrame containing only the tiles from the annotated tissue
         column, with the temporary cluster ID removed.
     """  # noqa: D205
     if group["annotation"].sum() == 0:
-        return mark_slide_origin(group)
+        return group
 
     sorted_group = group.sort_values("x").copy()
 
@@ -82,44 +101,123 @@ def filter_slide_tiles_annotated_column(group: pd.DataFrame) -> pd.DataFrame:
 
     filtered = sorted_group[sorted_group["_cluster"].isin(valid_ids)]
 
-    return mark_slide_origin(filtered.drop(columns=["_cluster"]))
+    return filtered.drop(columns=["_cluster"])
+
+
+def dist_to_lesion_um(
+    group: pd.DataFrame,
+    lesion_classes: list[str],
+    tile_extent: int,
+    stride: int,
+    mpp: float,
+) -> np.ndarray:
+    """Edge-to-edge distance (um) from each tile to the nearest lesion tile.
+
+    A lesion tile has coverage > 0 of any of ``lesion_classes``. Lesion tiles,
+    and tiles overlapping or touching one, get 0; slides without a lesion get
+    ``inf``.
+
+    Exact on the tile grid: with ``k = tile_extent / stride``, the edge distance
+    between two tiles ``g`` grid steps apart is ``stride * ||max(0, |g| - k)||``,
+    which is the Euclidean grid distance to the lesion tiles dilated by ``k``
+    steps in each direction.
+    """
+    cols = [c for c in lesion_classes if c in group.columns]
+    lesion = (group[cols] > 0).any(axis=1).to_numpy() if cols else np.zeros(0)
+    if not lesion.any():
+        return np.full(len(group), np.inf)
+
+    if tile_extent % stride:
+        raise ValueError(
+            f"tile_extent {tile_extent} is not a multiple of stride {stride}"
+        )
+    k = tile_extent // stride
+
+    gx = (group["x"].to_numpy() // stride).astype(np.int64)
+    gy = (group["y"].to_numpy() // stride).astype(np.int64)
+    #: Pad by k so the dilation never clips at the border.
+    ox, oy = gx.min() - k, gy.min() - k
+    gx, gy = gx - ox, gy - oy
+    grid = np.zeros((gy.max() + k + 1, gx.max() + k + 1), dtype=bool)
+    grid[gy[lesion], gx[lesion]] = True
+
+    near = binary_dilation(grid, structure=np.ones((2 * k + 1, 2 * k + 1), dtype=bool))
+    steps = distance_transform_edt(~near)
+    return steps[gy, gx] * stride * mpp
+
+
+def process_slide(
+    group: pd.DataFrame,
+    policy: FilterPolicy,
+    slides: dict[str, dict[str, Any]],
+) -> pd.DataFrame:
+    """Apply the cohort policy to all tiles of one slide."""
+    slide = slides[group["slide_id"].iloc[0]]
+
+    group = group.copy()
+    group["dist_to_lesion_um"] = dist_to_lesion_um(
+        group,
+        policy.lesion_classes,
+        tile_extent=int(slide["tile_extent_x"]),
+        stride=int(slide["stride_x"]),
+        mpp=float(slide["mpp_x"]),
+    )
+
+    if policy.negative_slide_category is not None:
+        is_negative = slide["category"] == policy.negative_slide_category
+    else:
+        is_negative = float(group["annotation"].sum()) == 0.0
+
+    if is_negative:
+        #: The slide-level diagnosis covers the whole slide (negative slides are
+        #: normal throughout), so every section is trusted.
+        kept = group
+    elif policy.section_rule == "annotated_tiles":
+        kept = group[group["annotation"] > 0]
+    else:
+        kept = filter_slide_tiles_annotated_column(group)
+
+    kept = kept.copy()
+    kept["from_negative_slide"] = is_negative
+    return kept
 
 
 @with_cli_args(["+preprocessing=filter_tiles"])
 @hydra.main(config_path="../configs", config_name="preprocessing", version_base=None)
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
+    policy = FilterPolicy.from_config(config)
+
     with tempfile.TemporaryDirectory() as tmpdir:
         for split, split_uri in config.dataset.mlflow_uris.tiling.items():
             local_dir = Path(mlflow.artifacts.download_artifacts(split_uri))
 
-            slides = local_dir / "slides"
-            tiles = local_dir / "tiles"
+            slides_path = local_dir / "slides"
+            tiles_path = local_dir / "tiles"
 
-            ds_tiles = ray.data.read_parquet(str(tiles))
-            ds_slides = ray.data.read_parquet(str(slides))
+            #: One row per slide (tiling copies every dataset.csv column into it,
+            #: `category` included); small enough to pass to every group.
+            slides_df = ray.data.read_parquet(str(slides_path)).to_pandas()
+            slides = slides_df.set_index("id").to_dict(orient="index")
 
-            ds_slides = ds_slides.map_batches(
-                lambda df: df[["id", "path"]].rename(columns={"id": "slide_id"}),
-                batch_format="pandas",
-            )
-
-            ds_tiles_with_path = ds_tiles.join(
-                ds_slides, join_type="inner", num_partitions=2, on=("slide_id",)
-            )
-            filtered_ds_tiles = ds_tiles_with_path.groupby("slide_id").map_groups(
-                filter_slide_tiles_annotated_column, batch_format="pandas"
+            filtered = (
+                ray.data.read_parquet(str(tiles_path))
+                .groupby("slide_id")
+                .map_groups(
+                    process_slide,  # type: ignore[arg-type]
+                    fn_args=(policy, slides),
+                    batch_format="pandas",
+                )
             )
 
             save_dir = Path(tmpdir) / split
             save_dir.mkdir(parents=True, exist_ok=True)
 
-            ds_slides = ray.data.read_parquet(str(slides))
             rows = config.row_per_file
-            ds_slides.write_parquet(str(save_dir / "slides"), min_rows_per_file=rows)
-            filtered_ds_tiles.write_parquet(
-                str(save_dir / "tiles"), min_rows_per_file=rows
+            ray.data.read_parquet(str(slides_path)).write_parquet(
+                str(save_dir / "slides"), min_rows_per_file=rows
             )
+            filtered.write_parquet(str(save_dir / "tiles"), min_rows_per_file=rows)
 
         logger.log_artifacts(tmpdir, config.mlflow_artifact_path)
 
