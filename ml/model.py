@@ -1,5 +1,6 @@
 """The tile classifier: a decode head over standardised frozen embeddings."""
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -156,3 +157,54 @@ class TileClassifier(LightningModule):
         return AdamW(
             self.decode_head.parameters(), lr=self.lr, weight_decay=self.weight_decay
         )
+
+
+class UntrainedHeads(TileClassifier):
+    """``n_heads`` untrained decode heads over the scaler of a real checkpoint.
+
+    The null of the shuffled-label check (protocol §9). Head k is
+    ``decode_head()`` built after ``torch.manual_seed(k)`` in a forked RNG, so
+    it depends on k alone, not on ``seed_everything``, and the global RNG is
+    left as it was. The heads live in ``heads``; ``decode_head`` is empty.
+    Loading is not strict, because the checkpoint's learned ``decode_head``
+    has no counterpart: only ``mean``, ``scale`` and the unused ``pos_weight``
+    load, the heads keep their initial weights, and without a scaler in the
+    checkpoint ``_check_scaler`` refuses to predict. The scaler must be a real
+    run's: a checkpoint with a ``shuffle_seed`` is refused whatever the config
+    says. Predict only; one pass gives an ``(N, n_heads)`` score per tile,
+    which ``TilePredictions`` writes as ``head_0``..``head_<n_heads - 1>``.
+    """
+
+    def __init__(
+        self, decode_head: Callable[[], nn.Module], n_heads: int, **kwargs: Any
+    ) -> None:
+        super().__init__(decode_head=nn.Identity(), **kwargs)
+        self.strict_loading = False
+        heads = []
+        for seed in range(n_heads):
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(seed)
+                heads.append(decode_head())
+        self.heads = nn.ModuleList(heads)
+
+    def setup(self, stage: str) -> None:
+        if stage != "predict":
+            raise ValueError("untrained heads only predict, with checkpoint=<real run>")
+
+    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        saved = checkpoint.get("shuffle_seed")
+        if saved is not None:
+            raise ValueError(
+                "untrained heads need the scaler of a real run, the checkpoint "
+                f"was trained with shuffle_seed={saved}"
+            )
+        super().on_load_checkpoint(checkpoint)
+
+    def forward(self, x: Tensor) -> Outputs:
+        x = (x - self.mean) / self.scale
+        return torch.cat([head(x) for head in self.heads], dim=1)
+
+    def predict_step(
+        self, batch: PredictInput, batch_idx: int, dataloader_idx: int = 0
+    ) -> Outputs:
+        return self(batch[0]).sigmoid()  # (N, n_heads), also for one head

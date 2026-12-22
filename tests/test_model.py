@@ -1,20 +1,21 @@
 """Unit tests for ml.model -- synthetic split artifacts only."""
 
 import re
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 import pytest
 import torch
-from lightning import Callback, LightningModule, Trainer
+from lightning import Callback, LightningModule, Trainer, seed_everything
 from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.preprocessing import StandardScaler
 from torch import nn
 
 from ml.data import DataModule
 from ml.data.datasets.embeddings import SlideEmbeddings, fit_scaler
-from ml.model import TileClassifier
+from ml.model import TileClassifier, UntrainedHeads
 from ml.modeling.decode_head import EmbeddingClassifier
 from tests.test_data_module import DIM, _data_module, _slides, _write_split
 
@@ -441,3 +442,111 @@ def test_validate_and_a_resumed_fit_refuse_another_shuffle_seed(
         )
     # refused before the weights load
     assert torch.equal(model.decode_head.proj.weight, before)
+
+
+# --- untrained heads (protocol §9) --------------------------------------------------
+
+
+def _heads(n_heads: int = 50, hidden_dims: tuple[int, ...] = ()) -> UntrainedHeads:
+    return UntrainedHeads(
+        partial(EmbeddingClassifier, DIM, hidden_dims=hidden_dims, dropout=0.5),
+        n_heads=n_heads,
+        in_features=DIM,
+        lr=0.1,
+        weight_decay=0.05,
+        class_weighting=True,
+        min_std=1e-8,
+    )
+
+
+def _real_checkpoint(
+    tmp_path: Path, hidden_dims: tuple[int, ...] = ()
+) -> tuple[Path, DataModule]:
+    data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
+    trainer = _trainer(tmp_path)
+    trainer.fit(_model(hidden_dims=hidden_dims), datamodule=data)
+    trainer.save_checkpoint(tmp_path / "real.ckpt")
+    return tmp_path / "real.ckpt", data
+
+
+@pytest.mark.parametrize("hidden_dims", [(), (8,)])
+def test_untrained_heads_take_only_the_scaler_from_the_checkpoint(
+    tmp_path: Path, hidden_dims: tuple[int, ...]
+) -> None:
+    ckpt, data = _real_checkpoint(tmp_path, hidden_dims)
+    heads = _heads(hidden_dims=hidden_dims)
+    initial = {k: v.clone() for k, v in heads.heads.state_dict().items()}
+    assert list(heads.decode_head.parameters()) == []
+    out = _trainer(tmp_path).predict(heads, datamodule=data, ckpt_path=ckpt)
+    assert out is not None
+    learned = torch.load(ckpt, weights_only=True)["state_dict"]
+    assert torch.equal(heads.mean, learned["mean"])
+    assert torch.equal(heads.scale, learned["scale"])
+    assert not heads.mean.isnan().any()
+    loaded = heads.heads.state_dict()
+    assert loaded.keys() == initial.keys()
+    assert all(torch.equal(loaded[k], initial[k]) for k in initial)
+    for head in heads.heads:
+        for name, value in head.state_dict().items():
+            assert not torch.equal(value, learned[f"decode_head.{name}"]), name
+
+
+def test_untrained_heads_refuse_a_checkpoint_without_a_scaler(tmp_path: Path) -> None:
+    ckpt, data = _real_checkpoint(tmp_path)
+    checkpoint = torch.load(ckpt, weights_only=True)
+    del checkpoint["state_dict"]["mean"], checkpoint["state_dict"]["scale"]
+    torch.save(checkpoint, tmp_path / "no_scaler.ckpt")
+    with pytest.raises(RuntimeError, match="no scaler"):
+        _trainer(tmp_path).predict(
+            _heads(), datamodule=data, ckpt_path=tmp_path / "no_scaler.ckpt"
+        )
+
+
+@pytest.mark.parametrize("seed", [0, 3])
+def test_untrained_heads_refuse_a_shuffled_checkpoint_even_with_its_seed(
+    tmp_path: Path, seed: int
+) -> None:
+    ckpt, _ = _real_checkpoint(tmp_path)
+    shuffled = _rewritten(ckpt, seed)
+    data = _data_module(
+        _write_split(tmp_path / "again"),
+        tmp_path / "hf",
+        1,
+        3,
+        f"data.train.shuffle_seed={seed}",  # the same seed: still refused
+    )
+    recorder = PredictRecorder()
+    with pytest.raises(ValueError, match=f"real run.*shuffle_seed={seed}$"):
+        _trainer(tmp_path, callbacks=[recorder]).predict(
+            _heads(), datamodule=data, ckpt_path=shuffled
+        )
+    assert recorder.batches == 0
+
+
+@pytest.mark.parametrize("stage", ["fit", "validate"])
+def test_untrained_heads_only_predict(tmp_path: Path, stage: str) -> None:
+    data = _data_module(_write_split(tmp_path / "train"), tmp_path / "hf")
+    with pytest.raises(ValueError, match="untrained heads only predict"):
+        getattr(_trainer(tmp_path), stage)(_heads(), datamodule=data)
+
+
+def test_the_heads_differ_and_each_is_its_own_seed(tmp_path: Path) -> None:
+    torch.manual_seed(123)
+    state = torch.get_rng_state()
+    first = _heads()
+    assert torch.equal(torch.get_rng_state(), state)  # the global RNG is left
+    seed_everything(7)
+    second = _heads()  # seed_everything changes nothing
+    for a, b in zip(first.heads, second.heads, strict=True):
+        assert all(torch.equal(a.state_dict()[k], v) for k, v in b.state_dict().items())
+    weights = [head.state_dict()["proj.weight"] for head in first.heads]
+    assert len(weights) == 50
+    assert not any(
+        torch.equal(weights[i], weights[j]) for i in range(50) for j in range(i)
+    )
+    for k in (0, 49):  # head k is the decode head built after manual_seed(k)
+        torch.manual_seed(k)
+        alone = EmbeddingClassifier(DIM, hidden_dims=(), dropout=0.5)
+        built = first.heads[k].state_dict()
+        assert built.keys() == alone.state_dict().keys()
+        assert all(torch.equal(built[n], v) for n, v in alone.state_dict().items())

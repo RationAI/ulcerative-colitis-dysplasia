@@ -174,3 +174,16 @@ def test_fetched_predictions_carry_the_sha256_of_every_file_read(
         }
         for name in ("a", "b")
     ]
+
+
+def test_a_file_of_untrained_heads_is_not_read_as_predictions(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    heads = {f"head_{k}": pd.Series([0.1, 0.2], dtype="float32") for k in range(3)}
+    pd.DataFrame({"x": [0, 1], "y": [0, 0]} | heads).to_parquet(
+        tmp_path / "1.parquet", index=False
+    )
+    with pytest.raises(
+        pa.ArrowInvalid, match=r"No match for FieldRef.Name\(prediction\)"
+    ):
+        read_predictions(tmp_path)
