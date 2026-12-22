@@ -1,5 +1,6 @@
 """Unit tests for ml.model -- synthetic split artifacts only."""
 
+import re
 from pathlib import Path
 from typing import Any, cast
 
@@ -320,3 +321,123 @@ def test_only_the_head_is_optimised() -> None:
         id(p) for p in model.decode_head.parameters()
     }
     assert (group["lr"], group["weight_decay"]) == (0.1, 0.05)
+
+
+# --- the shuffle seed of a checkpoint (protocol §9) ---------------------------------
+
+
+class PredictRecorder(Callback):
+    """Counts the predict batches that ran."""
+
+    def __init__(self) -> None:
+        self.batches = 0
+
+    def on_predict_batch_end(self, *_: Any, **__: Any) -> None:
+        self.batches += 1
+
+
+def _cv_data(tmp_path: Path, seed: int | None) -> DataModule:
+    """Val fold 1 of a split without mixed slides, so its labels can be shuffled."""
+    from tests.test_embeddings import CV_CASES, CV_SLIDES
+    from tests.test_embeddings import _write_split as write_cases
+
+    root = tmp_path / "cv"
+    uri = (
+        str(root)
+        if root.exists()
+        else write_cases(root, CV_CASES, DIM, None, CV_SLIDES)
+    )
+    value = "null" if seed is None else seed
+    return _data_module(uri, tmp_path / "hf", 1, 3, f"data.train.shuffle_seed={value}")
+
+
+def _cv_checkpoint(tmp_path: Path, seed: int | None) -> Path:
+    trainer = _trainer(tmp_path)
+    trainer.fit(_model(), datamodule=_cv_data(tmp_path, seed))
+    trainer.save_checkpoint(tmp_path / f"seed_{seed}.ckpt")
+    return tmp_path / f"seed_{seed}.ckpt"
+
+
+_MISSING = object()
+
+
+def _rewritten(ckpt: Path, seed: object) -> Path:
+    """A copy of ``ckpt`` with another shuffle_seed, or without the key."""
+    checkpoint = torch.load(ckpt, weights_only=True)
+    if seed is _MISSING:
+        del checkpoint["shuffle_seed"]
+    else:
+        checkpoint["shuffle_seed"] = seed
+    path = ckpt.with_name(f"rewritten_{ckpt.name}")
+    torch.save(checkpoint, path)
+    return path
+
+
+@pytest.mark.parametrize("seed", [None, 0, 3])
+def test_a_checkpoint_records_its_shuffle_seed_and_loads_with_it(
+    tmp_path: Path, seed: int | None
+) -> None:
+    ckpt = _cv_checkpoint(tmp_path, seed)
+    saved = torch.load(ckpt, weights_only=True)["shuffle_seed"]  # plain types only
+    assert saved == seed and type(saved) is type(seed)
+    recorder = PredictRecorder()
+    data = _cv_data(tmp_path, seed)
+    _trainer(tmp_path, callbacks=[recorder]).predict(
+        _model(), datamodule=data, ckpt_path=ckpt
+    )
+    assert recorder.batches > 0
+
+
+@pytest.mark.parametrize(
+    ("saved", "configured"), [(None, 0), (0, None), (3, None), (None, 3), (0, 3)]
+)
+def test_predict_refuses_a_checkpoint_of_another_shuffle_seed(
+    tmp_path: Path, saved: int | None, configured: int | None
+) -> None:
+    ckpt = _rewritten(_cv_checkpoint(tmp_path, None), saved)
+    recorder = PredictRecorder()
+    data = _cv_data(tmp_path, configured)
+    shown = ["null" if s is None else str(s) for s in (saved, configured, saved)]
+    message = (
+        "trained with shuffle_seed={}, the config has data.train.shuffle_seed={}: "
+        "set data.train.shuffle_seed={}"
+    ).format(*shown)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        _trainer(tmp_path, callbacks=[recorder]).predict(
+            _model(), datamodule=data, ckpt_path=ckpt
+        )
+    assert recorder.batches == 0  # nothing predicted, so nothing written
+
+
+@pytest.mark.parametrize(("configured", "fails"), [(None, False), (0, True)])
+def test_a_checkpoint_without_a_shuffle_seed_is_a_real_run(
+    tmp_path: Path, configured: int | None, fails: bool
+) -> None:
+    ckpt = _rewritten(_cv_checkpoint(tmp_path, None), _MISSING)
+    assert "shuffle_seed" not in torch.load(ckpt, weights_only=True)
+    trainer = _trainer(tmp_path)
+    data = _cv_data(tmp_path, configured)
+    if fails:
+        with pytest.raises(ValueError, match="trained with shuffle_seed=null"):
+            trainer.predict(_model(), datamodule=data, ckpt_path=ckpt)
+    else:
+        trainer.predict(_model(), datamodule=data, ckpt_path=ckpt)
+
+
+@pytest.mark.parametrize("stage", ["validate", "fit"])
+@pytest.mark.parametrize(("saved", "configured"), [(None, 3), (3, None)])
+def test_validate_and_a_resumed_fit_refuse_another_shuffle_seed(
+    tmp_path: Path, stage: str, saved: int | None, configured: int | None
+) -> None:
+    ckpt = _rewritten(_cv_checkpoint(tmp_path, None), saved)
+    data = _cv_data(tmp_path, configured)
+    model = _model()
+    before = model.decode_head.proj.weight.detach().clone()
+    learned = torch.load(ckpt, weights_only=True)["state_dict"]
+    assert not torch.equal(learned["decode_head.proj.weight"], before)
+    with pytest.raises(ValueError, match=re.escape("set data.train.shuffle_seed")):
+        getattr(_trainer(tmp_path, max_epochs=2), stage)(
+            model, datamodule=data, ckpt_path=ckpt
+        )
+    # refused before the weights load
+    assert torch.equal(model.decode_head.proj.weight, before)

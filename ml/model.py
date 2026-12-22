@@ -1,6 +1,6 @@
 """The tile classifier: a decode head over standardised frozen embeddings."""
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from lightning import LightningModule
@@ -15,6 +15,10 @@ from ml.typing import Input, Outputs, PredictInput
 
 if TYPE_CHECKING:
     from ml.data import DataModule
+
+
+def _yaml(seed: int | None) -> str:
+    return "null" if seed is None else str(seed)
 
 
 class TileClassifier(LightningModule):
@@ -35,6 +39,11 @@ class TileClassifier(LightningModule):
     after ``setup``; it is the same value, because the cap is seeded and reads
     the tiles in a fixed order. The validation loss uses the same criterion as
     the training loss, so the two curves are comparable.
+
+    A checkpoint records the ``data.train.shuffle_seed`` it was trained with
+    (protocol §9), and loading it (predict, validate, a resumed fit) needs the
+    same value in the config, so predictions of a shuffled-label model are
+    never logged as a real run's. A checkpoint without the key is a real run.
     """
 
     mean: Tensor
@@ -76,6 +85,26 @@ class TileClassifier(LightningModule):
         if self.class_weighting:
             w_neg, w_pos = class_weights(train)
             cast("Tensor", self.criterion.pos_weight).fill_(w_pos / w_neg)
+
+    def _shuffle_seed(self) -> int | None:
+        """``data.train.shuffle_seed`` of the attached DataModule; missing is null."""
+        data = cast("DataModule", self.trainer.datamodule)  # type: ignore[attr-defined]
+        seed = data.datasets["train"].get("shuffle_seed")
+        # an int, not an OmegaConf node: the checkpoint loads with weights_only
+        return None if seed is None else int(seed)
+
+    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        checkpoint["shuffle_seed"] = self._shuffle_seed()
+
+    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        # called before the weights load, so nothing runs on a mismatch
+        saved, configured = checkpoint.get("shuffle_seed"), self._shuffle_seed()
+        if saved != configured:
+            raise ValueError(
+                f"the checkpoint was trained with shuffle_seed={_yaml(saved)}, "
+                f"the config has data.train.shuffle_seed={_yaml(configured)}: "
+                f"set data.train.shuffle_seed={_yaml(saved)} to use this checkpoint"
+            )
 
     def _check_scaler(self) -> None:
         if self.mean.isnan().any() or self.scale.isnan().any():
