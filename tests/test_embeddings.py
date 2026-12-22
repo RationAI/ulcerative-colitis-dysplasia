@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 from datasets import Dataset
@@ -22,6 +23,7 @@ from ml.data.datasets.embeddings import (
     class_weights,
     fit_scaler,
     label_tile_table,
+    shuffle_slide_labels,
 )
 from ml.data.datasets.labels import LabelConfig, assign_labels, labelled_tiles
 
@@ -450,3 +452,186 @@ def test_class_weights_need_both_classes() -> None:
     tiles = Dataset.from_dict({"label": [0, 0]})
     with pytest.raises(ValueError, match="both classes"):
         class_weights([SlideEmbeddings("001", tiles)])
+
+
+#: (id, name, fold, labels of its tiles); ids are not in name order on purpose.
+#: Fold 0 has two classes and an unlabelled slide, fold 1 another mix, fold 2
+#: one class only.
+SHUFFLE_SLIDES = [
+    ("s9", "p01", 0, [1, 1, -1]),
+    ("s2", "p02", 0, [1, -1, 1]),
+    ("s7", "n01", 0, [0, 0, -1]),
+    ("s4", "n02", 0, [-1, 0, 0]),
+    ("s5", "u01", 0, [-1, -1, -1]),
+    ("s6", "p03", 1, [1, 1, 1]),
+    ("s3", "n03", 1, [0, -1, 0]),
+    ("s8", "n04", 1, [0, 0, 0]),
+    ("s1", "n05", 1, [-1, 0, 0]),
+    ("s10", "n06", 2, [0, 0, -1]),
+    ("s11", "n07", 2, [0, 0, 0]),
+]
+
+
+def _shuffle_tables(
+    rows: list[tuple[str, str, int, list[int]]] = SHUFFLE_SLIDES,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    slides = pd.DataFrame(
+        {
+            "id": [r[0] for r in rows],
+            "path": [f"/d/{r[1]}.mrxs" for r in rows],
+            "fold": [r[2] for r in rows],
+        }
+    )
+    tiles = pd.DataFrame(
+        [
+            {
+                "slide_id": slide_id,
+                "x": 224 * i,
+                "y": 0,
+                "label": label,
+                "reason": "" if label != -1 else "near_lesion",
+            }
+            for slide_id, _, _, labels in rows
+            for i, label in enumerate(labels)
+        ]
+    ).astype({"label": np.int8})
+    return tiles, slides
+
+
+def _slide_class(tiles: pd.DataFrame) -> pd.Series:
+    """The one label of every slide's labelled tiles."""
+    labelled = tiles[tiles["label"] != -1].groupby("slide_id")["label"]
+    assert (labelled.nunique() == 1).all(), "a slide got two classes"
+    return labelled.first()
+
+
+def _positives_per_fold(tiles: pd.DataFrame, slides: pd.DataFrame) -> pd.Series:
+    fold = slides.set_index("id")["fold"]
+    classes = _slide_class(tiles)
+    return classes.groupby(classes.index.map(fold)).sum()
+
+
+class _FixedRng:
+    """Stands in for ``np.random.default_rng``: a fixed permutation, every seed kept."""
+
+    def __init__(self, order: str) -> None:
+        self.order = order
+        self.seeds: list[list[int]] = []
+
+    def __call__(self, seed: list[int]) -> "_FixedRng":
+        self.seeds.append(list(seed))
+        return self
+
+    def permutation(self, n: int) -> np.ndarray:
+        identity = np.arange(n)
+        return identity if self.order == "identity" else identity[::-1]
+
+
+def test_the_identity_permutation_gives_the_original_labels_exactly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tiles, slides = _shuffle_tables()
+    rng = _FixedRng("identity")
+    monkeypatch.setattr(np.random, "default_rng", rng)
+    pd.testing.assert_frame_equal(shuffle_slide_labels(tiles, slides, 7), tiles)
+    # one generator per fold, drawn from (shuffle_seed, fold) only
+    assert rng.seeds == [[7, 0], [7, 1], [7, 2]]
+
+
+def test_slides_are_permuted_in_name_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    tiles, slides = _shuffle_tables()
+    monkeypatch.setattr(np.random, "default_rng", _FixedRng("reversed"))
+    shuffled = _slide_class(shuffle_slide_labels(tiles, slides, 0))
+    # fold 0 in name order: n01 0, n02 0, p01 1, p02 1 -> reversed: 1, 1, 0, 0
+    # fold 1: n03 0, n04 0, n05 0, p03 1 -> reversed: 1, 0, 0, 0
+    names = dict(zip(slides["id"], slides["path"].str[3:6], strict=True))
+    by_name = {names[slide_id]: int(c) for slide_id, c in shuffled.items()}
+    assert by_name == {
+        "n01": 1, "n02": 1, "p01": 0, "p02": 0,
+        "n03": 1, "n04": 0, "n05": 0, "p03": 0,
+        "n06": 0, "n07": 0,
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_each_fold_keeps_its_number_of_positive_slides(seed: int) -> None:
+    tiles, slides = _shuffle_tables()
+    shuffled = shuffle_slide_labels(tiles, slides, seed)
+    pd.testing.assert_series_equal(
+        _positives_per_fold(shuffled, slides), _positives_per_fold(tiles, slides)
+    )
+
+
+def test_a_class_never_moves_to_another_fold() -> None:
+    # fold 0 is all positive, fold 1 all negative: any draw across the folds
+    # would mix them
+    rows = [(f"a{i}", f"a{i}", 0, [1, 1]) for i in range(4)]
+    rows += [(f"b{i}", f"b{i}", 1, [0, 0]) for i in range(4)]
+    tiles, slides = _shuffle_tables(rows)
+    for seed in range(20):
+        pd.testing.assert_frame_equal(shuffle_slide_labels(tiles, slides, seed), tiles)
+
+
+def test_unlabelled_tiles_reason_and_the_input_are_kept() -> None:
+    tiles, slides = _shuffle_tables()
+    before = tiles.copy()
+    shuffled = shuffle_slide_labels(tiles, slides, 3)
+    pd.testing.assert_frame_equal(tiles, before)  # not changed in place
+    pd.testing.assert_frame_equal(
+        shuffled.drop(columns="label"), tiles.drop(columns="label")
+    )
+    assert shuffled["label"].dtype == tiles["label"].dtype
+    unlabelled = tiles["label"] == -1
+    assert (shuffled["label"][unlabelled] == -1).all()
+    assert (shuffled["label"][~unlabelled] != -1).all()
+
+
+def test_the_result_does_not_depend_on_the_row_order() -> None:
+    tiles, slides = _shuffle_tables()
+    rng = np.random.default_rng(0)
+    moved_tiles = tiles.iloc[rng.permutation(len(tiles))]
+    moved_slides = slides.iloc[rng.permutation(len(slides))]
+    key = ["slide_id", "x", "y"]
+    for seed in range(5):
+        expected = shuffle_slide_labels(tiles, slides, seed).sort_values(key)
+        got = shuffle_slide_labels(moved_tiles, moved_slides, seed).sort_values(key)
+        pd.testing.assert_frame_equal(got, expected)
+
+
+def test_the_same_seed_gives_the_same_labels_and_seeds_differ() -> None:
+    tiles, slides = _shuffle_tables()
+    once = shuffle_slide_labels(tiles, slides, 4)
+    pd.testing.assert_frame_equal(shuffle_slide_labels(tiles, slides, 4), once)
+    drawn = {
+        tuple(shuffle_slide_labels(tiles, slides, seed)["label"]) for seed in range(10)
+    }
+    assert len(drawn) > 1
+
+
+def test_a_slide_with_both_classes_fails_with_its_name() -> None:
+    rows = [*SHUFFLE_SLIDES, ("s12", "m01", 1, [1, 0, -1])]
+    tiles, slides = _shuffle_tables(rows)
+    with pytest.raises(ValueError, match=r"both positive and negative.*'m01'"):
+        shuffle_slide_labels(tiles, slides, 0)
+
+
+def test_a_fold_of_one_class_is_kept_without_an_error() -> None:
+    tiles, slides = _shuffle_tables()
+    in_fold_2 = tiles["slide_id"].isin(["s10", "s11"])
+    for seed in range(20):
+        shuffled = shuffle_slide_labels(tiles, slides, seed)
+        pd.testing.assert_frame_equal(shuffled[in_fold_2], tiles[in_fold_2])
+
+
+def test_a_slide_without_labelled_tiles_takes_no_part() -> None:
+    # one labelled slide among unlabelled ones: whatever the seed, it keeps its class
+    rows = [("a", "a", 0, [-1, -1]), ("b", "b", 0, [1, -1]), ("c", "c", 0, [-1])]
+    tiles, slides = _shuffle_tables(rows)
+    for seed in range(20):
+        pd.testing.assert_frame_equal(shuffle_slide_labels(tiles, slides, seed), tiles)
+
+
+def test_a_tile_of_an_unknown_slide_fails() -> None:
+    tiles, slides = _shuffle_tables()
+    with pytest.raises(ValueError, match=r"not in the slide table: \['s9'\]"):
+        shuffle_slide_labels(tiles, slides[slides["id"] != "s9"], 0)

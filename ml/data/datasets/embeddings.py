@@ -15,6 +15,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 from datasets import Dataset, concatenate_datasets
 from rationai.mlkit.data.datasets import MetaTiledSlides, SlidesTilesLoader
@@ -107,6 +108,57 @@ def cap_negatives(
             ds = SlideEmbeddings(ds.slide, ds.tiles.select(rows))
         capped.append(ds)
     return capped
+
+
+def shuffle_slide_labels(
+    tiles: pd.DataFrame, slides: pd.DataFrame, shuffle_seed: int
+) -> pd.DataFrame:
+    """``tiles`` with the classes of its slides permuted within each fold.
+
+    The shuffled-label check of protocol §9 permutes labels at slide level.
+    ``tiles`` holds ``slide_id`` and ``label`` (1, 0 or -1) of every tile;
+    ``slides`` holds ``id``, ``path`` and ``fold``. A slide's class is the
+    label of its labelled tiles. Within each fold, the slides with at least
+    one labelled tile, in name order (``path`` stem, then ``id``), take a
+    permutation of their classes drawn from ``default_rng([shuffle_seed,
+    fold])``, and every labelled tile takes its slide's new class. Tiles
+    labelled -1 and every other column are kept; ``tiles`` is not changed.
+
+    Raises:
+        ValueError: If a slide has both positive and negative tiles, or a tile
+            belongs to no slide of ``slides``.
+    """
+    names = pd.Series(
+        [Path(path).stem for path in slides["path"]], index=slides["id"].to_numpy()
+    )
+    folds = pd.Series(slides["fold"].to_numpy(), index=slides["id"].to_numpy())
+    unknown = sorted(set(tiles["slide_id"]) - set(names.index))
+    if unknown:
+        raise ValueError(f"tiles of slides not in the slide table: {unknown}")
+    is_labelled = tiles["label"].isin([POSITIVE, NEGATIVE]).to_numpy()
+    labels = tiles.loc[is_labelled].groupby("slide_id")["label"]
+    classes = labels.max()
+    mixed = classes.index[labels.min() != classes]
+    if len(mixed):
+        raise ValueError(
+            f"slides with both positive and negative tiles: {sorted(names[mixed])}"
+        )
+    units = pd.DataFrame(
+        {
+            "slide_id": classes.index,
+            "name": names[classes.index].to_numpy(),
+            "fold": folds[classes.index].to_numpy(),
+            "label": classes.to_numpy(),
+        }
+    ).sort_values(["name", "slide_id"])
+    shuffled: dict[str, int] = {}
+    for fold, unit in units.groupby("fold", sort=True):
+        rng = np.random.default_rng([shuffle_seed, int(fold)])
+        drawn = unit["label"].to_numpy()[rng.permutation(len(unit))]
+        shuffled.update(zip(unit["slide_id"], drawn.tolist(), strict=True))
+    label = tiles["label"].to_numpy().copy()
+    label[is_labelled] = tiles["slide_id"][is_labelled].map(shuffled).to_numpy()
+    return tiles.assign(label=label)
 
 
 def fit_scaler(
