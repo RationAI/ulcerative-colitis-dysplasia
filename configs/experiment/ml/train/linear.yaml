@@ -19,10 +19,11 @@ model:
   in_features: 1536 # prov-gigapath
 
 metadata:
-  run_name: "HunCRC ${metadata.hyperparams.head} fold ${data.train.val_fold}"
+  run_name: "HunCRC ${metadata.hyperparams.head} fold ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}"
   description: >-
     HunCRC tile classifier (${metadata.hyperparams.head} head) on frozen
-    ${data.embedding_model} embeddings, validation fold ${data.train.val_fold}.
+    ${data.embedding_model} embeddings, validation fold
+    ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}.
   hyperparams:
     head: linear
     embedding_model: ${data.embedding_model}
@@ -30,6 +31,7 @@ metadata:
     seed: ${seed}
     neg_cap: ${data.train.neg_cap}
     cap_seed: ${data.train.cap_seed}
+    shuffle_seed: ${data.train.shuffle_seed}
     batch_size: ${data.batch_size}
     max_epochs: ${trainer.max_epochs}
     lr: ${model.lr}

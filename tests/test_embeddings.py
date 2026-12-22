@@ -107,6 +107,7 @@ def _write_split(
     cases: list[tuple[dict[str, Any], int | None]],
     dim: int = 3,
     shard: int | None = None,
+    slides: Dataset = SLIDES,
 ) -> str:
     """Write a split artifact as preprocessing does: row shards, not per slide.
 
@@ -124,7 +125,7 @@ def _write_split(
         rows.append(tile | {"embedding": key + [0.0] * (dim - len(key))})
     (root / "slides").mkdir(parents=True)
     (root / "tiles").mkdir()
-    pq.write_table(pa.Table.from_pydict(SLIDES.to_dict()), root / "slides/0.parquet")
+    pq.write_table(pa.Table.from_pydict(slides.to_dict()), root / "slides/0.parquet")
     table = pa.Table.from_pylist(rows)  # embedding is list<double>
     starts = [0, 3] if shard is None else range(0, len(rows), shard)
     ends = [*starts[1:], len(rows)]
@@ -635,3 +636,236 @@ def test_a_tile_of_an_unknown_slide_fails() -> None:
     tiles, slides = _shuffle_tables()
     with pytest.raises(ValueError, match=r"not in the slide table: \['s9'\]"):
         shuffle_slide_labels(tiles, slides[slides["id"] != "s9"], 0)
+
+
+# --- shuffled labels in TileEmbeddings ---------------------------------------------
+
+#: 5 folds, each with an adenoma slide (6 LG tiles, one carcinoma tile) and a
+#: negative slide (3 normal tiles, one carcinoma tile); names 111-120
+CV_SLIDES = Dataset.from_dict(
+    {
+        "id": [f"s{n}" for n in range(11, 21)],
+        "path": [f"/d/{100 + n}.mrxs" for n in range(11, 21)],
+        "category": ["adenoma", "negative"] * 5,
+        "polyp_type": ["tubular_adenoma", "Not_applicable"] * 5,
+        "fold": [0, 0, 1, 1, 2, 2, 3, 3, 4, 4],
+    }
+)
+CV_CASES: list[tuple[dict[str, Any], int | None]] = [
+    case
+    for i, slide_id in enumerate(CV_SLIDES["id"])
+    for case in (
+        [(_tile(slide_id, x, lowgrade_dysplasia=1.0), 1) for x in range(6)]
+        + [(_tile(slide_id, 6, adenocarcinoma=1.0), None)]
+        if i % 2 == 0
+        else [(_tile(slide_id, x, normal=1.0), 0) for x in range(3)]
+        + [(_tile(slide_id, 3, adenocarcinoma=0.2), None)]
+    )
+]
+#: what c25ba83 (before shuffle_seed) gave on this split for val_fold 1, the
+#: training side capped at 2 negatives with cap_seed 0: slide -> (label, x of
+#: its tiles), the scaler (batch 4, min_std 1e-8) and the class weights. Taken
+#: by running c25ba83's ml/ on the same split (golden.py, PR 5 log, step 2);
+#: the same script on the new code gave identical output for all 5 folds.
+C25BA83_TRAIN = {
+    "111": (1, [0, 1, 2, 3, 4, 5]),
+    "112": (0, [1, 2]),
+    "115": (1, [0, 1, 2, 3, 4, 5]),
+    "116": (0, [0, 1]),
+    "117": (1, [0, 1, 2, 3, 4, 5]),
+    "118": (0, [0, 2]),
+    "119": (1, [0, 1, 2, 3, 4, 5]),
+    "120": (0, [0, 2]),
+}
+C25BA83_VAL = {"113": (1, [0, 1, 2, 3, 4, 5]), "114": (0, [0, 1, 2])}
+C25BA83_SCALER_MEAN = [15.75, 2.6249999999999996, 0.3333333432674408]
+C25BA83_SCALER_SCALE = [2.98956518577535, 1.6723860200324565, 1.0]
+C25BA83_CLASS_WEIGHTS = (2.0, 0.6666666666666666)
+
+
+def _cv_side(
+    uri: str,
+    val_fold: int,
+    *,
+    validation: bool,
+    shuffle_seed: int | None,
+    neg_cap: int | None = None,
+) -> TileEmbeddings:
+    return TileEmbeddings(
+        "train",
+        uri,
+        CONFIG,
+        val_fold=val_fold,
+        validation=validation,
+        neg_cap=neg_cap,
+        cap_seed=0,
+        cache_dir=str(Path(uri).parent / "hf"),
+        shuffle_seed=shuffle_seed,
+    )
+
+
+def _by_slide(ds: TileEmbeddings) -> dict[str, tuple[int, list[int]]]:
+    """Slide -> (its one label, x of its tiles); fails if a slide has two labels."""
+    out = {}
+    for d in cast("list[SlideEmbeddings]", ds.datasets):
+        labels = set(d.tiles["label"])
+        assert len(labels) == 1, (d.slide, labels)
+        out[d.slide] = (int(labels.pop()), list(d.tiles["x"]))
+    return out
+
+
+def _fold_0_swap_seed() -> int:
+    """A seed whose permutation swaps the two slides of fold 0 (111 and 112)."""
+    return next(
+        s
+        for s in range(100)
+        if np.random.default_rng([s, 0]).permutation(2).tolist() == [1, 0]
+    )
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_a_real_run_reads_what_c25ba83_read(tmp_path: Path) -> None:
+    uri = _write_split(tmp_path / "train", CV_CASES, slides=CV_SLIDES)
+    train = _cv_side(uri, 1, validation=False, shuffle_seed=None, neg_cap=2)
+    val = _cv_side(uri, 1, validation=True, shuffle_seed=None)
+    assert _by_slide(train) == C25BA83_TRAIN
+    assert _by_slide(val) == C25BA83_VAL
+    slides = cast("list[SlideEmbeddings]", train.datasets)
+    scaler = fit_scaler(slides, batch_size=4, min_std=1e-8)
+    assert scaler.mean_.tolist() == C25BA83_SCALER_MEAN
+    assert scaler.scale_.tolist() == C25BA83_SCALER_SCALE
+    assert class_weights(slides) == C25BA83_CLASS_WEIGHTS
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_every_model_sees_the_same_shuffled_class_of_a_slide(tmp_path: Path) -> None:
+    uri = _write_split(tmp_path / "train", CV_CASES, slides=CV_SLIDES)
+    seed = _fold_0_swap_seed()
+    seen: dict[str, set[int]] = {}
+    for val_fold in range(5):
+        for validation in (False, True):
+            side = _cv_side(uri, val_fold, validation=validation, shuffle_seed=seed)
+            for slide, (label, _) in _by_slide(side).items():
+                seen.setdefault(slide, set()).add(label)
+    # every slide is in 4 training sides and 1 validation side, always one class
+    assert set(seen) == {str(100 + n) for n in range(11, 21)}
+    assert all(len(labels) == 1 for labels in seen.values()), seen
+    assert seen["111"] == {0} and seen["112"] == {1}  # fold 0 swapped
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_the_cap_falls_on_the_shuffled_negatives(tmp_path: Path) -> None:
+    uri = _write_split(tmp_path / "train", CV_CASES, slides=CV_SLIDES)
+    real = _by_slide(_cv_side(uri, 1, validation=False, shuffle_seed=None, neg_cap=2))
+    assert (real["111"], real["112"]) == ((1, [0, 1, 2, 3, 4, 5]), (0, [1, 2]))
+    seed = _fold_0_swap_seed()
+    shuffled = _by_slide(
+        _cv_side(uri, 1, validation=False, shuffle_seed=seed, neg_cap=2)
+    )
+    label, xs = shuffled["111"]  # was positive, now negative: capped to 2
+    assert label == 0 and len(xs) == 2 and set(xs) <= set(range(6))
+    assert shuffled["112"] == (1, [0, 1, 2])  # was negative, now positive: all kept
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_the_shuffle_changes_only_the_label_column_and_writes_no_cache(
+    tmp_path: Path,
+) -> None:
+    import datasets.config
+
+    import ml.data.datasets.embeddings as module
+
+    uri = _write_split(tmp_path / "train", CV_CASES, slides=CV_SLIDES)
+    cache_dir = str(Path(uri).parent / "hf")
+    _, real = module._load_split("train", uri, CONFIG, cache_dir, 1)
+    caches = [Path(cache_dir), Path(datasets.config.HF_DATASETS_CACHE)]
+
+    def files() -> set[Path]:
+        return {f for c in caches if c.exists() for f in c.rglob("*")}
+
+    # the tables a TileEmbeddings is built from; the per-slide filter of
+    # labelled_tiles afterwards writes its indices as in a real run
+    before = files()
+    _, shuffled = module._load_split(
+        "train", uri, CONFIG, cache_dir, 1, _fold_0_swap_seed()
+    )
+    assert files() == before
+    assert shuffled.column_names == real.column_names
+    assert shuffled.features == real.features
+    changed = [c for c in real.column_names if real[c][:] != shuffled[c][:]]
+    assert changed == ["label"]  # every other column in the same row order
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_shuffle_seed_zero_shuffles_and_none_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ml.data.datasets.embeddings as module
+
+    seeds: list[int] = []
+
+    def spy(tiles: Any, slides: Any, shuffle_seed: int) -> Any:
+        seeds.append(shuffle_seed)
+        return shuffle_slide_labels(tiles, slides, shuffle_seed)
+
+    monkeypatch.setattr(module, "shuffle_slide_labels", spy)
+    uri = _write_split(tmp_path / "train", CV_CASES, slides=CV_SLIDES)
+    _cv_side(uri, 1, validation=False, shuffle_seed=None)
+    assert seeds == []
+    _cv_side(uri, 1, validation=False, shuffle_seed=0)
+    assert seeds == [0]
+
+
+@pytest.mark.parametrize(
+    ("split", "error"),
+    [("test_preliminary", ValueError), ("test_final", PermissionError)],
+)
+@pytest.mark.parametrize("seed", [0, -1])
+def test_a_shuffle_seed_off_the_train_split_fails_before_download(
+    split: str, error: type[Exception], seed: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def download(**_: Any) -> str:
+        raise AssertionError("downloaded")
+
+    monkeypatch.setattr(
+        "rationai.mlkit.data.datasets.slides_tiles_loader.download_artifacts",
+        download,
+    )
+    # test_final is refused first, whatever the seed; a missing local path would
+    # fail with FileNotFoundError had a guard not fired before the loader
+    with pytest.raises(error, match="test_final" if split == "test_final" else "train"):
+        TileEmbeddings(
+            split,
+            f"/mnt/nowhere/{split}",
+            CONFIG,
+            val_fold=0,
+            validation=False,
+            neg_cap=None,
+            cap_seed=0,
+            cache_dir="unused",
+            shuffle_seed=seed,
+        )
+
+
+def test_a_negative_shuffle_seed_fails_before_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def download(**_: Any) -> str:
+        raise AssertionError("downloaded")
+
+    monkeypatch.setattr(
+        "rationai.mlkit.data.datasets.slides_tiles_loader.download_artifacts",
+        download,
+    )
+    with pytest.raises(ValueError, match="shuffle_seed must be >= 0, got -1"):
+        TileEmbeddings(
+            "train",
+            "/mnt/nowhere/train",
+            CONFIG,
+            val_fold=0,
+            validation=False,
+            neg_cap=None,
+            cap_seed=0,
+            cache_dir="unused",
+            shuffle_seed=-1,
+        )

@@ -25,6 +25,9 @@ train:
   neg_cap: 5000 # negatives per slide, drawn once before the first epoch
   cap_seed: ???
   cache_dir: ??? # HF Arrow copy of the split's tables, tens of GB
+  # null: a real run. A seed shuffles the labels between slides within each
+  # fold (protocol §9), training and validation alike, before the cap.
+  shuffle_seed: null
 
 val:
   _target_: ml.data.datasets.embeddings.TileEmbeddings
@@ -36,3 +39,4 @@ val:
   neg_cap: null # validation is never capped
   cap_seed: ${..train.cap_seed}
   cache_dir: ${..train.cache_dir}
+  shuffle_seed: ${..train.shuffle_seed}

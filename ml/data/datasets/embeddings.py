@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from datasets import Dataset, concatenate_datasets
+from datasets import Dataset, Features, concatenate_datasets
 from rationai.mlkit.data.datasets import MetaTiledSlides, SlidesTilesLoader
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import Dataset as TorchDataset
@@ -211,12 +211,47 @@ def _load_tables(
     return slides, tiles
 
 
+def _with_shuffled_labels(
+    tiles: Dataset, slides: Dataset, shuffle_seed: int
+) -> Dataset:
+    """``tiles`` with only its ``label`` column replaced by ``shuffle_slide_labels``.
+
+    The embeddings are not copied and nothing is written to the HF cache: the
+    new column is an in-memory table joined side by side, in the original
+    column order, with the original row order and label type.
+    """
+    shuffled = shuffle_slide_labels(
+        tiles.select_columns(["slide_id", "label"]).to_pandas(),
+        slides.select_columns(["id", "path", "fold"]).to_pandas(),
+        shuffle_seed,
+    )
+    label = Dataset.from_dict(
+        {"label": shuffled["label"].to_numpy()},
+        features=Features({"label": tiles.features["label"]}),
+    )
+    return concatenate_datasets(
+        [tiles.remove_columns("label"), label], axis=1
+    ).select_columns(tiles.column_names)
+
+
 def _load_split(
-    split: str, uri: str, labels: LabelConfig, cache_dir: str, val_fold: int | None
+    split: str,
+    uri: str,
+    labels: LabelConfig,
+    cache_dir: str,
+    val_fold: int | None,
+    shuffle_seed: int | None = None,
 ) -> tuple[Dataset, Dataset]:
-    """The slide table and the tile table with ``label`` and ``reason``."""
+    """The slide table and the tile table with ``label`` and ``reason``.
+
+    With ``shuffle_seed`` the labels of the whole split, every fold, are
+    shuffled (``shuffle_slide_labels``) before any fold or tile is selected.
+    """
     slides, tiles = _load_tables(split, uri, cache_dir, val_fold)
-    return slides, label_tile_table(split, tiles, slides, labels)
+    tiles = label_tile_table(split, tiles, slides, labels)
+    if shuffle_seed is not None:
+        tiles = _with_shuffled_labels(tiles, slides, shuffle_seed)
+    return slides, tiles
 
 
 class TileEmbeddings(MetaTiledSlides[Sample]):
@@ -229,10 +264,17 @@ class TileEmbeddings(MetaTiledSlides[Sample]):
     ``cap_negatives``); validation is never capped. HF writes its Arrow copy
     of the tables to ``cache_dir``.
 
+    ``shuffle_seed`` (protocol §9) shuffles the labels of the train split
+    between slides within each fold (``shuffle_slide_labels``), for the
+    training and the validation side alike, before the negative cap; None is
+    a real run. Pass the same seed to both sides.
+
     Raises:
         PermissionError: If ``split`` is test_final, before anything is
             downloaded.
-        ValueError: If validation is capped or no slide is in ``val_fold``.
+        ValueError: If validation is capped, no slide is in ``val_fold``, or
+            ``shuffle_seed`` is negative or given for a split other than
+            train (before anything is downloaded).
     """
 
     def __init__(
@@ -245,16 +287,25 @@ class TileEmbeddings(MetaTiledSlides[Sample]):
         neg_cap: int | None,
         cap_seed: int,
         cache_dir: str,
+        shuffle_seed: int | None = None,
     ) -> None:
         check_splits([split])
         if validation and neg_cap is not None:
             raise ValueError("validation tiles are never capped")
+        if shuffle_seed is not None and split != "train":
+            raise ValueError(
+                f"labels are shuffled on the train split only, not {split}"
+            )
+        if shuffle_seed is not None and shuffle_seed < 0:
+            raise ValueError(f"shuffle_seed must be >= 0, got {shuffle_seed}")
         self.val_fold = val_fold
         self.validation = validation
         self.neg_cap = neg_cap
         self.cap_seed = cap_seed
         super().__init__(
-            slides_and_tiles=_load_split(split, uri, labels, cache_dir, val_fold)
+            slides_and_tiles=_load_split(
+                split, uri, labels, cache_dir, val_fold, shuffle_seed
+            )
         )
 
     def generate_datasets(self) -> Iterable[SlideEmbeddings]:

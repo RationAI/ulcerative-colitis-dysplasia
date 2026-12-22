@@ -293,3 +293,47 @@ def test_reverting_the_falsy_checkpoint_check_to_is_none_is_caught(
     # the path before the datamodule setup, so no cache is built either way)
     assert result.returncode != 0
     assert "predict needs a trained model" not in result.stderr
+
+
+# --- shuffled labels (protocol §9) -------------------------------------------------
+
+
+@pytest.mark.parametrize("experiment", ["linear", "mlp"])
+@pytest.mark.parametrize("seed", [None, 0, 4])
+def test_the_val_side_takes_the_shuffle_seed_of_the_train_side(
+    experiment: str, seed: int | None
+) -> None:
+    given = [] if seed is None else [f"data.train.shuffle_seed={seed}"]
+    config = _compose(experiment, *RUN_INPUTS, *given)
+    data = config.data
+    assert data.train.shuffle_seed == data.val.shuffle_seed == seed
+    assert config.metadata.hyperparams.shuffle_seed == seed
+    # the shuffle changes the labels only: training seed and cap seed stay
+    assert config.seed == data.train.val_fold == 1
+    assert data.train.cap_seed == data.val.cap_seed == 0
+    assert "shuffle_seed" not in data.predict  # predicting reads no labels
+
+
+@pytest.mark.parametrize("experiment", ["train/linear", "train/mlp", "predict/linear"])
+def test_a_shuffled_run_says_so_in_its_name(experiment: str) -> None:
+    import ml.__main__  # noqa: F401  # registers the run-name resolvers
+
+    def names(*overrides: str) -> tuple[str, str]:
+        with initialize_config_dir(config_dir=str(REPO / "configs"), version_base=None):
+            config = compose(
+                "ml",
+                overrides=[f"+experiment=ml/{experiment}", *RUN_INPUTS, *overrides],
+            )
+        return config.metadata.run_name, config.metadata.description
+
+    head = experiment.split("/")[1]
+    real_name, real_description = names()
+    assert real_name == (
+        f"HunCRC {head} predict fold 1"
+        if experiment.startswith("predict")
+        else f"HunCRC {head} fold 1"
+    )  # unchanged by the shuffle_seed key
+    assert real_description.endswith("validation fold 1.")
+    name, description = names("data.train.shuffle_seed=0")  # 0 is a seed, not off
+    assert name == f"{real_name}, shuffled labels seed 0"
+    assert description == f"{real_description[:-1]}, shuffled labels seed 0."
