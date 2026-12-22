@@ -12,3 +12,9 @@ regex_pattern: '^\d+_\d+_HE_[0-9A-Z]+\.(czi|json)$'
 target_groups:
   - "LG Dysplasia"
   - "HG Dysplasia"
+
+#: Output column names, so both cohorts write the same columns (target_groups
+#: stay the names in the annotation files).
+class_names:
+  LG Dysplasia: lowgrade_dysplasia
+  HG Dysplasia: highgrade_dysplasia

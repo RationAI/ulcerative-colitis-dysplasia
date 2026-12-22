@@ -24,11 +24,22 @@ from shapely.geometry.base import BaseGeometry
 
 QC_BLUR_MEAN_COLUMN = "mean_coverage(Piqe)"
 QC_ARTIFACTS_MEAN_COLUMN = "mean_coverage(ResidualArtifactsAndCoverage)"
-QC_SUBFOLDERS = {"blur": "blur_per_pixel", "artifacts": "artifacts_per_pixel"}
+#: Per-pixel QC masks in the QC service's output layout (#35).
+QC_SUBFOLDERS = {
+    "blur": "Piqe/blur_score_per_pixel",
+    "artifacts": "ResidualArtifactsAndCoverage/artifacts_per_pixel",
+}
+
+
+def qc_key(name: str) -> str:
+    """HunCRC workaround: the QC service writes numeric slide names without their
+    zero padding ("001" -> "1"), so numeric names are compared without it.
+    """  # noqa: D205
+    return name.lstrip("0") or "0" if name.isdigit() else name
 
 
 def qc_agg(row: dict[str, Any], df: pd.DataFrame) -> dict[str, Any]:
-    qc_df = cast("pd.Series", df.loc[Path(row["path"]).stem])
+    qc_df = cast("pd.Series", df.loc[qc_key(Path(row["path"]).stem)])
 
     row["blur_mean"] = qc_df[QC_BLUR_MEAN_COLUMN]
     row["artifacts_mean"] = qc_df[QC_ARTIFACTS_MEAN_COLUMN]
@@ -36,18 +47,13 @@ def qc_agg(row: dict[str, Any], df: pd.DataFrame) -> dict[str, Any]:
     return row
 
 
-def add_fold(row: dict[str, Any], df: pd.DataFrame) -> dict[str, Any]:
-    row["fold"] = df.loc[Path(row["path"]).stem, "fold"]
-    return row
-
-
-def add_annot_path(row: dict[str, Any], df: pd.DataFrame) -> dict[str, Any]:
-    row["annot_path"] = df.loc[Path(row["path"]).stem, "annot_path"]
-    return row
-
-
-def add_clarity(row: dict[str, Any], df: pd.DataFrame) -> dict[str, Any]:
-    row["clarity"] = df.loc[Path(row["path"]).stem, "clarity"]
+def add_slide_metadata(row: dict[str, Any], df: pd.DataFrame) -> dict[str, Any]:
+    """Copy every column of the split CSV row (matched by slide stem) into the slide row."""
+    meta = df.loc[Path(row["path"]).stem]
+    clash = set(meta.index) & set(row)
+    if clash:
+        raise ValueError(f"split columns clash with slide columns: {sorted(clash)}")
+    row.update(meta.to_dict())
     return row
 
 
@@ -77,12 +83,13 @@ def create_full_roi(tile_extent: int) -> Polygon:
 
 
 def generate_generators(
-    annot_path: Path,
+    annot_path: str,
     full_roi: BaseGeometry,
     coords_list: list[tuple[int, int]],
     downsample: float,
     target_groups: list[str],
 ) -> list[Generator[Any, None, None]]:
+    """Per class, the annotated part of every whole tile (in tile-level coordinates)."""
     class_generators = []
     parser = EMPAIAParser(annot_path)
     for label in target_groups:
@@ -104,11 +111,50 @@ def generate_generators(
     return class_generators
 
 
+def class_coverages(
+    coord: tuple[int, int],
+    class_polys: list[BaseGeometry],
+    target_groups: list[str],
+    class_names: dict[str, str],
+    full_tile_classes: set[str],
+    full_tile_also: set[str],
+    tile_extent: int,
+) -> dict[str, float]:
+    """Fraction of the tile covered by each class, plus ``annotation``.
+
+    Lesion classes are measured on the central half of the tile (the region that
+    decides a positive label). Classes in ``full_tile_classes`` (normal,
+    inflammation) are measured on the whole tile, because a negative tile must be
+    negative everywhere the model sees. Classes in ``full_tile_also`` (output names)
+    additionally get a ``<name>_full`` column with their whole-tile coverage.
+    ``annotation`` is the sum of the whole-tile coverages of all classes (not their
+    union), so it can exceed 1 where classes overlap.
+    """
+    tile_area = float(tile_extent * tile_extent)
+    x, y = coord
+    half = create_half_roi(tile_extent)
+    half = box(*(v + o for v, o in zip(half.bounds, (x, y, x, y), strict=True)))
+    half_area = half.area
+
+    coverages: dict[str, float] = {}
+    for label, poly in zip(target_groups, class_polys, strict=True):
+        name = class_names.get(label, label)
+        if label in full_tile_classes:
+            coverages[name] = poly.area / tile_area
+        else:
+            coverages[name] = poly.intersection(half).area / half_area
+        if name in full_tile_also:
+            coverages[f"{name}_full"] = poly.area / tile_area
+    coverages["annotation"] = sum(p.area for p in class_polys) / tile_area
+    return coverages
+
+
 def tile(
     row: dict[str, Any],
-    full_roi: BaseGeometry,
-    annot_folder: Path,
     target_groups: list[str],
+    class_names: dict[str, str],
+    full_tile_classes: set[str],
+    full_tile_also: set[str],
 ) -> list[dict[str, Any]]:
     coords_gen = grid_tiles(
         slide_extent=(row["extent_x"], row["extent_y"]),
@@ -118,18 +164,16 @@ def tile(
 
     coords_list = list(coords_gen)
     downsample = row["downsample"]
-    tile_area = full_roi.area
+    tile_extent = int(row["tile_extent_x"])
+    full_roi = create_full_roi(tile_extent)
 
-    slide_name = Path(row["path"]).stem
-    annot_path = annot_folder / f"{slide_name}.json"
-
-    class_generators = []
     if row["annot_path"] == "NEGATIVE":
-        for _ in target_groups:
-            class_generators.append(Polygon() for _ in coords_list)
+        class_generators: list[Any] = [
+            (Polygon() for _ in coords_list) for _ in target_groups
+        ]
     else:
         class_generators = generate_generators(
-            annot_path, full_roi, coords_list, downsample, target_groups
+            row["annot_path"], full_roi, coords_list, downsample, target_groups
         )
 
     return [
@@ -150,14 +194,15 @@ def tile(
                 "epithelium_mask_path": row["epithelium_mask_path"],
                 "blur_mask_path": row["blur_mask_path"],
                 "artifacts_mask_path": row["artifacts_mask_path"],
-                **{
-                    label: class_poly.area / tile_area
-                    for label, class_poly in zip(
-                        target_groups, class_polys, strict=True
-                    )
-                },
-                "annotation": sum(class_poly.area for class_poly in class_polys)
-                / tile_area,
+                **class_coverages(
+                    coord,
+                    class_polys,
+                    target_groups,
+                    class_names,
+                    full_tile_classes,
+                    full_tile_also,
+                    tile_extent,
+                ),
             }
         )
         for coord, *class_polys in zip(coords_list, *class_generators, strict=True)
@@ -181,7 +226,7 @@ def filter_tissue(row: dict[str, Any], threshold: float) -> bool:
     return row["tissue"] >= threshold
 
 
-def select(row: dict[str, Any], target_labels: list[str]) -> dict[str, Any]:
+def select(row: dict[str, Any], class_columns: list[str]) -> dict[str, Any]:
     selected_row = {
         "slide_id": row["slide_id"],
         "x": row["tile_x"],
@@ -195,8 +240,8 @@ def select(row: dict[str, Any], target_labels: list[str]) -> dict[str, Any]:
         "fold": row.get("fold"),
     }
 
-    for label in target_labels:
-        selected_row[label] = row[label]
+    for name in class_columns:
+        selected_row[name] = row[name]
 
     return selected_row
 
@@ -206,29 +251,30 @@ def tiling(
     qc_folder: Path,
     tissue_folder: Path,
     epithelium_folder: Path,
-    annot_folder: Path,
     tile_extent: int,
     stride: int,
     mpp: float,
     tissue_threshold: float,
     target_groups: list[str],
+    class_names: dict[str, str],
+    full_tile_classes: set[str],
+    full_tile_also: set[str],
 ) -> tuple[ray.data.Dataset, ray.data.Dataset]:
-    qc_df = pd.read_csv(qc_folder / "qc_metrics.csv", index_col="slide_name")
+    qc_df = pd.read_csv(
+        qc_folder / "qc_metrics.csv", index_col="slide_name", dtype={"slide_name": str}
+    )
+    qc_df.index = qc_df.index.map(qc_key)
+    class_columns = [class_names.get(label, label) for label in target_groups]
+    class_columns += [f"{n}_full" for n in class_columns if n in full_tile_also]
 
     paths = df["slide_path"].tolist()
 
     slides = (
         read_slides(paths, tile_extent=tile_extent, stride=stride, mpp=mpp)
         .map(row_hash)
-        .map(add_annot_path, fn_args=(df,))
         .map(qc_agg, fn_args=(qc_df,))  # pyright: ignore[reportArgumentType]
+        .map(add_slide_metadata, fn_args=(df,))  # pyright: ignore[reportArgumentType]
     )
-
-    if "fold" in df.columns:
-        slides = slides.map(add_fold, fn_args=(df,))  # pyright: ignore[reportArgumentType]
-
-    if "clarity" in df.columns:
-        slides = slides.map(add_clarity, fn_args=(df,))  # pyright: ignore[reportArgumentType]
 
     half_roi = create_half_roi(tile_extent)
     full_roi = create_full_roi(tile_extent)
@@ -240,7 +286,7 @@ def tiling(
         )
         .flat_map(
             tile,
-            fn_args=(half_roi, annot_folder, target_groups),
+            fn_args=(target_groups, class_names, full_tile_classes, full_tile_also),
         )
         .repartition(target_num_rows_per_block=4096)
         .with_column(
@@ -290,7 +336,7 @@ def tiling(
             ),  # pyright: ignore[reportCallIssue]
         )
         .map(extract_coverages, fn_args=("blur", "artifacts", "epithelium"))  # pyright: ignore[reportArgumentType]
-        .map(select, fn_args=(target_groups,))  # pyright: ignore[reportArgumentType]
+        .map(select, fn_args=(class_columns,))  # pyright: ignore[reportArgumentType]
     )
 
     return slides, tiles
@@ -302,12 +348,13 @@ def tiling(
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
     qc_folder = Path(download_artifacts(config.dataset.mlflow_uris.qc))
     tissue_folder = Path(download_artifacts(config.dataset.mlflow_uris.tissue))
-    annot_folder = Path(config.dataset.annot_path)
-    epithelium_folder = Path(config.dataset.epithelium)
+    epithelium_folder = Path(download_artifacts(config.dataset.mlflow_uris.epithelium))
 
     for name, split_uri in config.dataset.mlflow_uris.splits.items():
         split = pd.read_csv(
-            mlflow.artifacts.download_artifacts(split_uri), index_col="slide_id"
+            download_artifacts(split_uri),
+            index_col="slide_id",
+            dtype={"slide_id": str, "case_id": str},
         )
 
         ds_slides, ds_tiles = tiling(
@@ -315,12 +362,14 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             qc_folder=qc_folder,
             tissue_folder=tissue_folder,
             epithelium_folder=epithelium_folder,
-            annot_folder=annot_folder,
             tile_extent=config.tile_extent,
             stride=config.stride,
             mpp=config.mpp,
             tissue_threshold=config.tissue_threshold,
-            target_groups=list(config.target_groups),
+            target_groups=list(config.dataset.target_groups),
+            class_names=dict(config.dataset.get("class_names") or {}),
+            full_tile_classes=set(config.full_tile_classes),
+            full_tile_also=set(config.full_tile_also),
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
