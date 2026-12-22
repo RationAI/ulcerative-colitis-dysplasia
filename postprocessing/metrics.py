@@ -51,8 +51,17 @@ from postprocessing.roc import roc_counts
 #: the ``reason`` of every tile of a slide excluded by the label config
 EXCLUDED_SLIDE = "excluded_slide"
 #: the metrics that may be averaged across folds (prevalence-free); never a
-#: threshold, which belongs to its fold and dtype
-AVERAGEABLE_PREFIXES = ("auroc", "sensitivity_at_spec_")
+#: threshold, which belongs to its fold and dtype; ``auroc`` also covers the
+#: median per-slide AUROC of ``within_slide``. A group's fraction above the
+#: threshold may be averaged, as each fold applies its own threshold; its
+#: median score may not, as the fold models' scores are on no common scale.
+#: tests/test_averageable.py pins every metric by name.
+AVERAGEABLE_PREFIXES = (
+    "auroc",
+    "sensitivity_at_spec_",
+    "specificity_at_threshold",
+    "fraction_above_threshold",
+)
 
 
 def binary_metrics(

@@ -21,6 +21,13 @@ it must be read against: AUPRC with its prevalence, F1 with its all-dysplasia
 baseline, an AUROC with its n. The tile AUROC is named for what it measures,
 positives against negatives of safe slides, which is not the clinical task:
 IBD-49 found that 0.993 there was a shortcut through the slide type.
+
+The pass conditions come with it (PR 4b): the within-slide metric (§4) for
+normal and every strict normal definition in config, none of them primary;
+the shortcut test (§5), without a verdict, as its pass limit is open (§13);
+and the breakdowns by slide category and tissue (§11). The ``notes`` table
+says how to read them. Slides of a safe category with dysplasia tiles are
+listed on their own: that is a finding, not noise.
 """
 
 import tempfile
@@ -42,6 +49,13 @@ from ml.data.splits import check_splits
 from ml.environment import environment
 from postprocessing.aggregations import SCORES, slide_scores
 from postprocessing.bootstrap import bootstrap, repeat_slides
+from postprocessing.breakdowns import (
+    ALL_TILES,
+    category_groups,
+    group_rates,
+    positive_on_safe_categories,
+    shortcut_groups,
+)
 from postprocessing.metrics import (
     AVERAGEABLE_PREFIXES,
     fold_summary,
@@ -52,6 +66,15 @@ from postprocessing.metrics import (
     tiles_in_several_grades,
 )
 from postprocessing.predictions import fetch_predictions, join_predictions, slide_names
+from postprocessing.tile_sets import (
+    NORMAL,
+    StrictRule,
+    TissueRule,
+    normal_rules,
+    normal_sets,
+    tissue_sets,
+)
+from postprocessing.within_slide import median_auroc, pooled_metrics, slide_aurocs
 
 
 #: the splits the stage evaluates; test_final is refused by check_splits first
@@ -60,6 +83,24 @@ EVALUATION_SPLITS = ("train", "test_preliminary")
 OUT_OF_FOLD = "train"
 #: the slide classes resampled by the bootstrap, as B-E
 STRATA = ("positive", "safe", "other")
+#: column prefixes of the normal sets and the tissues on the joined tiles
+SET, TISSUE = "set:", "tissue:"
+#: the §11 tissue of the tiles labelled dysplasia
+DYSPLASIA = "dysplasia"
+#: how to read the PR 4b tables, written next to them
+NOTES = {
+    "normal_sets": "Every strict normal set is a subset of normal, so its smaller"
+    " n is expected. No definition is the primary one: that decision is open.",
+    "shortcut": "No verdict: the pass limit of the shortcut test is open for the"
+    " pathologists (protocol §13).",
+    "breakdowns": "excluded_class takes any coverage > 0 of the classes the labels"
+    " exclude, lymphovascular_invasion too; a named tissue takes the tiles one of its"
+    " columns covers fully, over whatever area the tiling measured that column on."
+    " The aggregate is not the sum of the named rows.",
+    "per_slide_median": "A slide enters the median at min_tiles_per_class original"
+    " tiles of each class. A slide drawn twice by the bootstrap brings the same"
+    " tiles twice, not new ones, so the limit is never counted on drawn tiles.",
+}
 
 
 def _check_split(split: str) -> None:
@@ -75,6 +116,29 @@ def _averageable(metrics: Mapping[str, object]) -> list[str]:
 def _per_fold(rows: Mapping[int, pd.DataFrame], level: str) -> pd.DataFrame:
     """Per-fold tables of one row per ``level``, stacked with a fold level."""
     return pd.concat(rows, names=["fold", level])
+
+
+def _tissues(joined: pd.DataFrame, names: list[str]) -> pd.DataFrame:
+    """The §11 tissues of the joined tiles: dysplasia, normal and those of config."""
+    configured = joined[[TISSUE + n for n in names]].rename(
+        columns=lambda c: c.removeprefix(TISSUE)
+    )
+    return pd.concat(
+        [
+            pd.DataFrame(
+                {DYSPLASIA: joined["label"] == POSITIVE, NORMAL: joined[SET + NORMAL]}
+            ),
+            configured,
+        ],
+        axis=1,
+    )
+
+
+def _with_rule(
+    table: pd.DataFrame, level: str, rules: Mapping[str, str]
+) -> pd.DataFrame:
+    """``table`` with the rule behind each value of ``level`` in a ``rule`` column."""
+    return table.assign(rule=table.index.get_level_values(level).map(rules))
 
 
 def _summary(per_fold: pd.DataFrame, level: str) -> pd.DataFrame:
@@ -108,10 +172,41 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
     labels = hydra.utils.instantiate(config.labels)
     grades = {name: list(columns) for name, columns in config.grades.items()}
     coverage = sorted({c for columns in grades.values() for c in columns})
+    strict = {
+        name: StrictRule(
+            columns=tuple(rule.columns), min=rule.get("min"), max=rule.get("max")
+        )
+        for name, rule in config.strict_normal.items()
+    }
+    tissues = {
+        name: TissueRule(
+            columns=tuple(rule.get("columns", ())), reason=rule.get("reason")
+        )
+        for name, rule in config.tissues.items()
+    }
+    if {DYSPLASIA, NORMAL} & set(tissues):
+        raise ValueError(f"a tissue cannot be named {DYSPLASIA!r} or {NORMAL!r}")
+    rules = normal_rules(config.normal, strict)
+    tissue_rules = (
+        {DYSPLASIA: f"label == {POSITIVE}", NORMAL: rules[NORMAL]}
+        | {name: str(rule) for name, rule in tissues.items()}
+        | {ALL_TILES: "every tile"}
+    )
+    read = {config.normal, *coverage}
+    read |= {c for rule in strict.values() for c in rule.columns}
+    read |= {c for rule in tissues.values() for c in rule.columns}
     tiles = label_tile_table(config.split, tiles, slides, labels)
     tiles = tiles.select_columns(
-        ["slide_id", "x", "y", "label", "reason", *coverage]
+        ["slide_id", "x", "y", "label", "reason", *sorted(read)]
     ).to_pandas()
+    tiles = pd.concat(
+        [
+            tiles,
+            normal_sets(tiles, config.normal, strict).add_prefix(SET),
+            tissue_sets(tiles, tissues).add_prefix(TISSUE),
+        ],
+        axis=1,
+    )
     slides = slides.to_pandas()
     out_of_fold = config.split == OUT_OF_FOLD
     if out_of_fold and set(config.predictions) != set(slides["fold"]):
@@ -125,6 +220,13 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
         slides,
         labels.negative.categories,
         excluded_slide_names(slides, labels.exclude),
+    )
+    categories = pd.Series(slides["category"].to_numpy(), index=names.to_numpy())
+    positive_on_safe = positive_on_safe_categories(
+        tiles["slide_id"].map(names),
+        tiles["label"],
+        categories,
+        labels.negative.categories,
     )
     specificities = list(config.specificities)
     min_coverage = labels.positive.min_coverage
@@ -147,12 +249,54 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             ).assign(slide_class=lambda s: s["slide"].map(classes))
             inputs += [{"fold": fold} | row for row in files]
 
+        within, aurocs, shortcut, breakdown = {}, {}, {}, {}
+        for fold, j in joined.items():
+            for name in rules:
+                aurocs[fold, name] = slide_aurocs(
+                    j, SET + name, classes, min_tiles=config.min_tiles_per_class
+                )
+                within[fold, name] = pooled_metrics(
+                    j, SET + name, classes
+                ) | median_auroc(aurocs[fold, name])
+                shortcut[fold, name] = group_rates(
+                    j, shortcut_groups(j, SET + name, classes)
+                )
+            groups = category_groups(
+                _tissues(j, list(tissues)), j["slide"], classes, categories
+            )
+            rates = group_rates(j, groups)
+            rates.index = pd.MultiIndex.from_tuples(rates.index)
+            breakdown[fold] = rates
+        all_aurocs = {
+            name: pd.concat([aurocs[fold, name] for fold in joined]) for name in rules
+        }
+
         def statistic(counts: pd.Series) -> dict[str, float]:
             values: dict[str, list[float]] = {}
+            per_fold: dict[str, float] = {}
             for fold, fold_tiles in joined.items():
-                tile = tile_metrics(repeat_slides(fold_tiles, counts), specificities)
+                drawn = repeat_slides(fold_tiles, counts)
+                tile = tile_metrics(drawn, specificities)
                 for key in _averageable(tile):
                     values.setdefault(f"tile/{key}", []).append(float(tile[key]))
+                for name in rules:
+                    prefix = f"within_slide/{name}"
+                    pooled = pooled_metrics(drawn, SET + name, classes)
+                    median = median_auroc(aurocs[fold, name], counts)
+                    for metrics in (pooled, median):
+                        for key in _averageable(metrics):
+                            value = float(metrics[key])
+                            values.setdefault(f"{prefix}/{key}", []).append(value)
+                    # AUPRC is never averaged, so its CI is per fold
+                    per_fold[f"{prefix}/fold_{fold}/auprc"] = float(pooled["auprc"])
+                    rates = group_rates(
+                        drawn, shortcut_groups(drawn, SET + name, classes)
+                    )
+                    for group, row in rates.iterrows():
+                        for key in _averageable(row.to_dict()):
+                            values.setdefault(
+                                f"shortcut/{name}/{group}/{key}", []
+                            ).append(float(row[key]))
                 slide = slide_metrics(
                     repeat_slides(scores[fold], counts), classes, specificities
                 )
@@ -161,8 +305,14 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
                         value = float(slide.loc[name, key])
                         values.setdefault(f"slide/{name}/{key}", []).append(value)
             # the CI of the fold mean, as B-E; a NaN fold makes the replicate NaN
-            means = {key: float(np.mean(v)) for key, v in values.items()}
+            means = {key: float(np.mean(v)) for key, v in values.items()} | per_fold
             if out_of_fold:
+                for name, table in all_aurocs.items():
+                    median = median_auroc(table, counts)
+                    for key in _averageable(median):
+                        means[f"within_slide/{name}/all_slides/{key}"] = float(
+                            median[key]
+                        )
                 pooled = grade_metrics(
                     repeat_slides(pd.concat(joined.values()), counts),
                     grades,
@@ -190,6 +340,19 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             "aggregation",
         )
         all_scores = pd.concat(scores, names=["fold", "row"]).droplevel("row")
+        within_table = _with_rule(
+            pd.DataFrame(
+                list(within.values()),
+                index=pd.MultiIndex.from_tuples(within, names=["fold", "definition"]),
+            ),
+            "definition",
+            rules,
+        )
+        shortcut_table = _with_rule(
+            pd.concat(shortcut, names=["fold", "definition", "group"]),
+            "definition",
+            rules,
+        )
         ci = bootstrap(
             classes[classes.isin(STRATA)],
             statistic,
@@ -206,6 +369,21 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             "slides/summary": _summary(slide_table, "aggregation"),
             "excluded/slides": all_scores[all_scores["slide_class"] == "excluded"],
             "unlabelled/slides": all_scores[all_scores["slide_class"] == "unlabelled"],
+            "slides/positive_on_safe_category": positive_on_safe,
+            "within_slide/per_fold": within_table,
+            "within_slide/summary": _with_rule(
+                _summary(within_table.drop(columns="rule"), "definition"),
+                "definition",
+                rules,
+            ),
+            "within_slide/slides": pd.concat(aurocs, names=["fold", "definition"]),
+            "shortcut/per_fold": shortcut_table,
+            "breakdowns/per_fold": _with_rule(
+                pd.concat(breakdown, names=["fold", "category", "tissue"]),
+                "tissue",
+                tissue_rules,
+            ),
+            "notes": pd.Series(NOTES, name="note").rename_axis("topic").to_frame(),
             "bootstrap": ci,
             "provenance/thresholds": pd.DataFrame(
                 {
@@ -230,6 +408,13 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
                 pd.concat(joined.values()), coverage, min_coverage=min_coverage
             )
             tables["grades/pooled"] = pooled
+            tables["within_slide/all_slides"] = pd.DataFrame.from_dict(
+                {
+                    name: median_auroc(table) | {"rule": rules[name]}
+                    for name, table in all_aurocs.items()
+                },
+                orient="index",
+            ).rename_axis("definition")
         out = Path(tmp, "evaluation")
         for name, table in tables.items():
             path = out / f"{name}.csv"
@@ -255,6 +440,23 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
         headline[f"slide/{name}/auroc/mean"] = aurocs.mean()
         headline[f"slide/{name}/auroc/ci_low"] = ci.loc[f"slide/{name}/auroc", "low"]
         headline[f"slide/{name}/auroc/ci_high"] = ci.loc[f"slide/{name}/auroc", "high"]
+    for name in rules:
+        prefix = f"within_slide/{name}"
+        rows = within_table.xs(name, level="definition")
+        for key in ("auroc", "auroc_slide_median", "specificity_at_threshold"):
+            headline[f"{prefix}/{key}/mean"] = rows[key].mean()
+            headline[f"{prefix}/{key}/ci_low"] = ci.loc[f"{prefix}/{key}", "low"]
+            headline[f"{prefix}/{key}/ci_high"] = ci.loc[f"{prefix}/{key}", "high"]
+        for fold, row in rows.iterrows():
+            for key in ("auprc", "prevalence", "n_slides", "n_pos", "n_neg"):
+                headline[f"{prefix}/{key}/fold_{fold}"] = row[key]
+        for group in ("normal_in_positive", "normal_in_safe"):
+            key = f"shortcut/{name}/{group}/fraction_above_threshold"
+            fractions = shortcut_table.xs((name, group), level=("definition", "group"))
+            headline[f"{key}/mean"] = fractions["fraction_above_threshold"].mean()
+            headline[f"{key}/ci_low"] = ci.loc[key, "low"]
+            headline[f"{key}/ci_high"] = ci.loc[key, "high"]
+    headline["slide/n_positive_on_safe_category"] = len(positive_on_safe)
     logger.log_metrics({k: float(v) for k, v in headline.items()})
 
 

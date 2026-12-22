@@ -15,6 +15,7 @@ from hydra import compose, initialize_config_dir
 from mlflow import MlflowClient
 from omegaconf import OmegaConf
 
+from tests.test_averageable import ALIASES, AVERAGEABLE, STAGE_COLUMNS, canonical
 from tests.test_embeddings import CLASSES
 from tests.test_thresholds import _write_file
 
@@ -22,19 +23,38 @@ from tests.test_thresholds import _write_file
 REPO = Path(__file__).resolve().parents[1]
 MODEL = "prov-gigapath"
 #: name -> (fold, category, polyp type, tiles); 043 and 135 (no tile at all) are
-#: excluded by name, s07 by type; p04 has a carcinoma tile (label -1)
+#: excluded by name, s07 by type; p04 has a carcinoma tile (label -1). Every
+#: "neg" tile is normal (labels unchanged); on p01 the strict definitions split:
+#: "far" is beyond the test's 2000 um but has LG in the outer ring ("lg_full"),
+#: the other is clean but at 1000 um; s05 has an inflammation tile ("inf")
 SPLIT = {
-    "p01": (0, "negative", "Not_applicable", ["lg", "lg", "hg", "neg", "neg"]),
+    "p01": (0, "negative", "Not_applicable", ["lg", "lg", "hg", "far", "neg"]),
     "s02": (0, "negative", "Not_applicable", ["neg", "neg", "neg"]),
     "u03": (0, "non_neoplastic_lesion", "Not_applicable", ["unl", "unl"]),
     "p04": (1, "negative", "Not_applicable", ["lg", "hg", "hg", "neg", "neg", "crc"]),
-    "s05": (1, "negative", "Not_applicable", ["neg", "neg", "neg"]),
+    "s05": (1, "negative", "Not_applicable", ["neg", "neg", "inf"]),
     "043": (1, "negative", "Not_applicable", ["lg", "neg"]),
     "s07": (1, "adenoma", "sessile_serrated", ["lg", "neg"]),
     "135": (1, "negative", "Not_applicable", []),
 }
-#: the prediction of every tile kind; one negative of s02 scores above the positives
-SCORE = {"lg": 0.7, "hg": 0.9, "neg": 0.2, "unl": 0.5, "crc": 0.99}
+#: the prediction of every tile kind; one negative of s02 scores above the
+#: positives, one normal tile of p04 above its LG
+SCORE = {
+    "lg": 0.7,
+    "hg": 0.9,
+    "neg": 0.2,
+    "far": 0.2,
+    "inf": 0.2,
+    "unl": 0.5,
+    "crc": 0.99,
+}
+#: the strict normal columns and limits of every run here (the names of the
+#: full-tile columns are made up)
+STRICT = (
+    "strict_normal.strict_full_tile.columns=[lg_full,hg_full]",
+    "strict_normal.strict_distance.min=2000",
+    "min_tiles_per_class=1",
+)
 #: fold 1 calls its LG tile negative, fold 0 does not
 THRESHOLDS = "thresholds={0:0.6,1:0.8}"
 
@@ -45,6 +65,12 @@ def _write_split(root: Path, folds: bool = True) -> str:
         for x, kind in enumerate(kinds):
             tile: dict[str, Any] = {"slide_id": f"id{name}", "x": x, "y": y}
             tile |= dict.fromkeys(CLASSES, 0.0)
+            tile |= dict.fromkeys(["artifact", "resection_edge", "hg_full"], 0.0)
+            tile["lg_full"] = 0.1 if kind == "far" else 0.0
+            if kind in ("neg", "far"):
+                tile["normal"] = 1.0
+            if kind == "inf":
+                tile["inflammation"] = 1.0
             if kind == "lg":
                 tile["lowgrade_dysplasia"] = 1.0
             if kind == "hg":
@@ -52,8 +78,10 @@ def _write_split(root: Path, folds: bool = True) -> str:
             if kind == "crc":
                 tile["adenocarcinoma"] = 1.0
             annotated = kind in ("lg", "hg", "crc")
-            tile["annotation"] = float(annotated)
-            tile["dist_to_lesion_um"] = 0.0 if annotated else 1000.0
+            tile["annotation"] = float(kind not in ("unl",))
+            tile["dist_to_lesion_um"] = (
+                0.0 if annotated else 3000.0 if kind == "far" else 1000.0
+            )
             rows.append(tile | {"embedding": [0.0, 0.0]})
     slides: dict[str, list[Any]] = {
         "id": [f"id{n}" for n in SPLIT],
@@ -78,6 +106,8 @@ def _files(root: Path, fold: int | None) -> Path:
             score = [SCORE[k] for k in kinds]
             if name == "s02":
                 score[0] = 0.75
+            if name == "p04":
+                score[3] = 0.75  # above its LG: within-slide AUROC 5/6, not 1
             _write_file(root / f"{name}.parquet", y, score)
     return root
 
@@ -122,6 +152,7 @@ def _run(
             "bootstrap_seed=0",
             "n_resamples=20",
             "metadata.experiment_name=test",
+            *STRICT,
             *overrides,
         ],
         cwd=tmp_path,
@@ -145,6 +176,20 @@ def _evaluation(tmp_path: Path) -> tuple[Any, dict[str, pd.DataFrame]]:
     return run, tables
 
 
+def _check_averaging_decisions(run: Any, tables: dict[str, pd.DataFrame]) -> None:
+    """Every name the stage wrote has a decision on averaging (test_averageable)."""
+    columns = {canonical(c) for table in tables.values() for c in table.columns}
+    assert columns - AVERAGEABLE.keys() - STAGE_COLUMNS == set(), "no decision"
+    for key in tables["bootstrap"]["Unnamed: 0"]:
+        *parent, metric = key.split("/")
+        # a CI over the fold models is a CI of their mean; per fold, any metric
+        assert parent[-1].startswith("fold_") or AVERAGEABLE[canonical(metric)], key
+    for key in run.data.metrics:
+        *head, last = key.split("/")
+        if last in ("mean", "ci_low", "ci_high"):
+            assert AVERAGEABLE[canonical(ALIASES.get(head[-1], head[-1]))], key
+
+
 def test_the_run_inputs_of_the_stage_have_no_default() -> None:
     with initialize_config_dir(config_dir=str(REPO / "configs"), version_base=None):
         config = compose("postprocessing", overrides=["+postprocessing=evaluate"])
@@ -160,6 +205,24 @@ def test_the_run_inputs_of_the_stage_have_no_default() -> None:
     ):
         assert OmegaConf.is_missing(config, key), key
     assert config.n_resamples == 1000
+    # 4b: (a) has no default columns; (b) as approved
+    assert OmegaConf.is_missing(config.strict_normal.strict_full_tile, "columns")
+    assert config.strict_normal.strict_full_tile.max == 0
+    assert dict(config.strict_normal.strict_distance) == {
+        "columns": ["dist_to_lesion_um"],
+        "min": 500,
+    }
+    assert config.min_tiles_per_class == 50
+    assert config.normal == "normal"
+    assert {k: dict(v) for k, v in config.tissues.items()} == {
+        "inflammation": {"columns": ["inflammation"]},
+        "carcinoma": {"columns": ["adenocarcinoma"]},
+        "suspicious_for_invasion": {"columns": ["suspicious_for_invasion"]},
+        "necrosis": {"columns": ["tumor_necrosis"]},
+        "artifact": {"columns": ["artifact"]},
+        "resection_edge": {"columns": ["resection_edge"]},
+        "excluded_class": {"reason": "excluded_class"},
+    }
 
 
 def test_python_m_postprocessing_evaluate_on_the_validation_folds(
@@ -230,19 +293,112 @@ def test_python_m_postprocessing_evaluate_on_the_validation_folds(
     assert "slide/max/auroc/ci_high" in metrics
     assert not any(k.startswith("tile/auroc/") for k in metrics)
 
+    # PR 4b: within-slide (§4), shortcut (§5), breakdowns (§11)
+    within = tables["within_slide/per_fold"].set_index(["fold", "definition"])
+    counts = ["n_slides", "n_pos", "n_neg"]
+    assert within[counts].to_dict("index") == {
+        (0, "normal"): {"n_slides": 1, "n_pos": 3, "n_neg": 2},  # p01
+        (0, "strict_full_tile"): {"n_slides": 1, "n_pos": 3, "n_neg": 1},
+        (0, "strict_distance"): {"n_slides": 1, "n_pos": 3, "n_neg": 1},
+        (1, "normal"): {"n_slides": 1, "n_pos": 3, "n_neg": 2},  # p04
+        (1, "strict_full_tile"): {"n_slides": 1, "n_pos": 3, "n_neg": 2},
+        (1, "strict_distance"): {"n_slides": 0, "n_pos": 0, "n_neg": 0},
+    }
+    assert np.isnan(within.loc[(1, "strict_distance"), "auroc"])  # NaN, no error
+    assert within.loc[(0, "normal"), "specificity_at_threshold"] == 1.0
+    assert within.loc[(0, "strict_distance"), "rule"] == (
+        "normal >= 0.999999999 and dist_to_lesion_um >= 2000"
+    )
+    assert set(tables["within_slide/summary"]["definition"]) == set(
+        within.index.get_level_values("definition")
+    )
+    per_slide = tables["within_slide/slides"]
+    assert set(per_slide["slide"]) == {"p01", "p04"}  # positive slides only
+    assert (per_slide["left_out"].fillna("") == "").sum() == 5  # p04 has no (b)
+    every = tables["within_slide/all_slides"].set_index("definition")
+    assert every.loc["normal", "n_slides_in_median"] == 2  # both folds' slides
+
+    shortcut = tables["shortcut/per_fold"].set_index(["fold", "definition", "group"])
+    rows = shortcut.loc[(0, "normal")]
+    assert rows["n_tiles"].to_dict() == {
+        "normal_in_positive": 2,
+        "normal_in_safe": 3,
+        "negative_in_safe": 3,
+    }
+    assert rows.loc["normal_in_safe", "fraction_above_threshold"] == 1 / 3  # 0.75
+    # (b) at 2000 um: s02's normal tiles are at 1000 um, p01's "far" one is in
+    strict = shortcut.loc[(0, "strict_distance"), "n_tiles"]
+    assert strict[["normal_in_positive", "normal_in_safe"]].tolist() == [1, 0]
+
+    breakdown = tables["breakdowns/per_fold"].set_index(["fold", "category", "tissue"])
+    # p04's carcinoma tile, named and in the aggregate the labels excluded
+    assert breakdown.loc[(1, "negative", "carcinoma"), "n_tiles"] == 1
+    assert breakdown.loc[(1, "negative", "excluded_class"), "n_tiles"] == 1
+    assert breakdown.loc[(1, "all", "inflammation"), "n_tiles"] == 1  # s05
+    # only positive and safe slides: u03, 043, s07 and their categories are out
+    assert set(breakdown.index.get_level_values("category")) == {"negative", "all"}
+    assert breakdown.loc[(0, "all", "all_tiles"), "n_tiles"] == 8  # p01 + s02
+    rules = breakdown.xs((0, "all"), level=("fold", "category"))["rule"]
+    assert rules[
+        ["dysplasia", "excluded_class", "all_tiles", "carcinoma"]
+    ].tolist() == [
+        "label == 1",
+        "reason == 'excluded_class'",
+        "every tile",
+        "adenocarcinoma >= 0.999999999",
+    ]
+
+    on_safe = tables["slides/positive_on_safe_category"].set_index("slide")
+    assert on_safe["n_pos"].to_dict() == {"p01": 3, "p04": 3}  # category negative
+    assert metrics["slide/n_positive_on_safe_category"] == 2
+    assert set(tables["notes"]["topic"]) == {
+        "normal_sets",
+        "shortcut",
+        "breakdowns",
+        "per_slide_median",
+    }
+    assert {
+        "within_slide/normal/auroc",
+        "within_slide/normal/fold_0/auprc",
+        "within_slide/normal/all_slides/auroc_slide_median",
+        "shortcut/strict_full_tile/normal_in_safe/fraction_above_threshold",
+    } <= set(ci.index)
+    assert "within_slide/strict_distance/auroc_slide_median/ci_low" in metrics
+    # the median is weighted by the draws: a fold whose positive slide was not
+    # drawn has no median, exactly as its pooled AUROC has no tiles
+    pooled_auroc, median = (
+        "within_slide/normal/auroc",
+        "within_slide/normal/auroc_slide_median",
+    )
+    assert ci.loc[median, "n_valid"] == ci.loc[pooled_auroc, "n_valid"] < 20
+    # over all slides: p01 (1.0) and p04 (5/6) drawn in different numbers
+    all_median = ci.loc["within_slide/normal/all_slides/auroc_slide_median"]
+    assert all_median["low"] == pytest.approx(5 / 6) and all_median["high"] == 1.0
+    assert within.loc[(1, "normal"), "auroc"] == pytest.approx(5 / 6)
+    # the definitions behind every number are in the run's params
+    assert params["strict_normal/strict_distance/min"] == "2000"
+    assert params["strict_normal/strict_full_tile/columns"] == "['lg_full', 'hg_full']"
+    assert params["tissues/excluded_class/reason"] == "excluded_class"
+    _check_averaging_decisions(run, tables)
+
 
 def test_python_m_postprocessing_evaluate_on_test_preliminary(tmp_path: Path) -> None:
     result = _run(
         tmp_path, "test_preliminary", _predictions(tmp_path, True), THRESHOLDS
     )
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
-    _, tables = _evaluation(tmp_path)
+    run, tables = _evaluation(tmp_path)
     tiles = tables["tiles/per_fold"].set_index("fold")
     # every fold model scores the whole split
     assert (tiles["n_pos"] == 6).all() and (tiles["n_neg"] == 10).all()
     assert (tiles["n_excluded"] == 7).all()
     assert "grades/pooled" not in tables  # each model already sees every HG tile
     assert "grade_pooled/HG/auroc" not in set(tables["bootstrap"]["Unnamed: 0"])
+    # every model scores every slide: no median over all slides of the split
+    assert "within_slide/all_slides" not in tables
+    within = tables["within_slide/per_fold"]
+    assert (within[within["definition"] == "normal"]["n_slides"] == 2).all()
+    _check_averaging_decisions(run, tables)
 
 
 @pytest.mark.parametrize(
