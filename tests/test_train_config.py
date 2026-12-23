@@ -251,6 +251,37 @@ def test_predict_without_a_checkpoint_stops_before_loading_data(
     assert not (tmp_path / "hf").exists()  # the dataset cache was never built
 
 
+def test_a_failed_python_m_ml_run_ends_as_failed(tmp_path: Path) -> None:
+    """A refused run is FAILED in MLflow, not FINISHED.
+
+    Hydra turns the error into sys.exit(1), and MLflow's exit hook would then
+    end the still active run as FINISHED; fail_run_on_error ends it first.
+    """
+    overrides = _smoke_overrides(tmp_path, max_epochs=1)
+    overrides[0] = "+experiment=ml/predict/linear"  # and no checkpoint=
+    tracking = f"sqlite:///{tmp_path / 'mlflow.db'}"  # local, never the server
+    result = subprocess.run(
+        [sys.executable, "-m", "ml", *overrides],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": os.environ.get("HOME", str(tmp_path)),
+            "PYTHONPATH": str(REPO),
+            "MLFLOW_TRACKING_URI": tracking,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "predict needs a trained model: set checkpoint=" in result.stderr
+    client = MlflowClient(tracking)
+    experiment = client.get_experiment_by_name("test")
+    assert experiment is not None
+    (run,) = client.search_runs([experiment.experiment_id])
+    assert run.info.status == "FAILED"
+
+
 def test_reverting_the_falsy_checkpoint_check_to_is_none_is_caught(
     tmp_path: Path,
 ) -> None:
@@ -264,6 +295,9 @@ def test_reverting_the_falsy_checkpoint_check_to_is_none_is_caught(
     """
     shutil.copytree(REPO / "ml", tmp_path / "ml")
     (tmp_path / "configs").symlink_to(REPO / "configs", target_is_directory=True)
+    (tmp_path / "preprocessing").symlink_to(
+        REPO / "preprocessing", target_is_directory=True
+    )
     source = (REPO / "ml" / "__main__.py").read_text(encoding="utf-8")
     mutated = source.replace(
         'config.mode == "predict" and not config.checkpoint',
@@ -293,6 +327,7 @@ def test_reverting_the_falsy_checkpoint_check_to_is_none_is_caught(
     # the path before the datamodule setup, so no cache is built either way)
     assert result.returncode != 0
     assert "predict needs a trained model" not in result.stderr
+    assert "found no path for the best weights" in result.stderr
 
 
 # --- shuffled labels (protocol §9) -------------------------------------------------
