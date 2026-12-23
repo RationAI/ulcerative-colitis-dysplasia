@@ -9,6 +9,7 @@ from postprocessing.breakdowns import (
     group_rates,
     positive_on_safe_categories,
     shortcut_groups,
+    slide_rates,
 )
 
 
@@ -66,6 +67,98 @@ def test_a_tile_is_called_at_its_fold_threshold_in_the_score_dtype() -> None:
     rates = group_rates(joined, pd.DataFrame({"all": [True] * 3}))
     # float32(0.7) < 0.7, but the threshold is cast too, so it is called
     assert rates.loc["all", "fraction_above_threshold"] == 2 / 3
+
+
+def _groups(joined: pd.DataFrame) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "normal": joined["normal"],
+            "first_two": [True, True] + [False] * 6,
+            "nothing": False,
+        }
+    )
+
+
+def test_a_slide_of_a_group_reports_its_size_median_and_fraction_called() -> None:
+    table = slide_rates(_joined(), _groups(_joined()))
+    # normal of p: 0.7 and 0.2 at 0.5; of s: 0.6; x and u: 0.99 each
+    assert table.to_dict("index") == {
+        ("normal", "p"): {
+            "n_tiles": 2,
+            "median_score": pytest.approx(0.45),
+            "fraction_above_threshold": 1 / 2,
+        },
+        ("normal", "s"): {
+            "n_tiles": 1,
+            "median_score": 0.6,
+            "fraction_above_threshold": 1.0,
+        },
+        ("normal", "u"): {
+            "n_tiles": 1,
+            "median_score": 0.99,
+            "fraction_above_threshold": 1.0,
+        },
+        ("normal", "x"): {
+            "n_tiles": 1,
+            "median_score": 0.99,
+            "fraction_above_threshold": 1.0,
+        },
+        ("first_two", "p"): {
+            "n_tiles": 2,
+            "median_score": pytest.approx(0.8),
+            "fraction_above_threshold": 1.0,
+        },
+    }
+    # a slide without a tile in a group has no row there, an empty group none
+    assert table.index.names == ["group", "slide"]
+    assert table.index.get_level_values("group").unique().tolist() == [
+        "normal",
+        "first_two",
+    ]
+
+
+def test_the_slides_of_a_group_add_up_to_the_group() -> None:
+    joined = _joined()
+    groups = pd.concat(
+        [_groups(joined), shortcut_groups(joined, "normal", CLASSES)], axis=1
+    )
+    whole, slides = group_rates(joined, groups), slide_rates(joined, groups)
+    for group, row in whole.iterrows():
+        rows = slides[slides.index.get_level_values("group") == group]
+        assert len(rows) == row["n_slides"], group
+        assert rows["n_tiles"].sum() == row["n_tiles"], group
+        if row["n_tiles"]:
+            weighted = (rows["fraction_above_threshold"] * rows["n_tiles"]).sum()
+            assert weighted / row["n_tiles"] == pytest.approx(
+                row["fraction_above_threshold"]
+            ), group
+
+
+def test_a_slide_tile_is_called_at_its_fold_threshold_in_the_score_dtype() -> None:
+    joined = pd.DataFrame(
+        {
+            "slide": ["p", "p", "q"],
+            "prediction": np.array([0.7, 0.7, 0.4], dtype=np.float32),
+            "threshold": [0.7, 0.8, 0.3],
+        }
+    )
+    rates = slide_rates(joined, pd.DataFrame({"all": [True] * 3}))
+    # float32(0.7) < 0.7, but the threshold is cast too, so it is called
+    assert rates["fraction_above_threshold"].to_dict() == {
+        ("all", "p"): 1 / 2,
+        ("all", "q"): 1.0,
+    }
+
+
+def test_a_fold_without_tiles_has_an_empty_slide_table() -> None:
+    joined = _joined().iloc[:0]
+    table = slide_rates(joined, shortcut_groups(joined, "normal", CLASSES))
+    assert table.empty and table.index.names == ["group", "slide"]
+    assert table.dtypes.to_dict() == {
+        "n_tiles": np.dtype(int),
+        "median_score": np.dtype(float),
+        "fraction_above_threshold": np.dtype(float),
+    }
 
 
 def test_the_shortcut_compares_normal_of_positive_and_of_safe_slides() -> None:

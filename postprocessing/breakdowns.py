@@ -10,8 +10,9 @@ negative.
 - §5 shortcut: normal tiles of positive slides against normal tiles of safe
   slides, and all label-0 tiles of safe slides (B-E's third row: the
   unannotated tiles of negative slides are negatives by the label rule but
-  are not in a normal set). There is no verdict: the pass limit is open for
-  the pathologists (protocol §13).
+  are not in a normal set). The same per slide, as §5 asks for per-slide
+  medians too; not averaged, not bootstrapped. There is no verdict: the
+  pass limit is open for the pathologists (protocol §13).
 - §11 breakdowns: slide category x tissue, on the slides of the main result
   only (positive and safe); excluded and unlabelled slides have their own
   tables. The category ``all`` takes every slide of the main result and the
@@ -59,6 +60,28 @@ def group_rates(joined: pd.DataFrame, groups: pd.DataFrame) -> pd.DataFrame:
         }
     columns = ["n_slides", "n_tiles", "median_score", "fraction_above_threshold"]
     return pd.DataFrame.from_dict(rows, orient="index", columns=columns)
+
+
+def slide_rates(joined: pd.DataFrame, groups: pd.DataFrame) -> pd.DataFrame:
+    """``group_rates`` of every slide: n_tiles, median score, fraction called.
+
+    One row per (group, slide) with a tile in the group: a slide without
+    one has no row, so ``n_slides`` (always 1) is left out. The groups keep
+    their order, the slides are sorted.
+    """
+    per_slide = {
+        slide: group_rates(joined.iloc[at], groups.iloc[at])
+        for slide, at in joined.groupby("slide").indices.items()
+    }
+    columns = ["n_tiles", "median_score", "fraction_above_threshold"]
+    if not per_slide:  # a fold without tiles
+        index = pd.MultiIndex.from_arrays([[], []], names=["group", "slide"])
+        dtypes = dict(zip(columns, (int, float, float), strict=True))
+        return pd.DataFrame(columns=columns, index=index).astype(dtypes)
+    table = pd.concat(per_slide, names=["slide", "group"]).swaplevel()
+    table = table.loc[table["n_tiles"] > 0, columns]
+    order = table.index.get_level_values("group").map(list(groups).index)
+    return table.iloc[np.argsort(order, kind="stable")]
 
 
 def shortcut_groups(

@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from postprocessing.aggregations import slide_scores
-from postprocessing.breakdowns import group_rates
+from postprocessing.breakdowns import group_rates, slide_rates
 from postprocessing.metrics import (
     AVERAGEABLE_PREFIXES,
     binary_metrics,
@@ -117,6 +117,7 @@ def _produced() -> set[str]:
         dict.fromkeys(aurocs),
         dict.fromkeys(scores),
         dict.fromkeys(group_rates(joined, joined[["normal"]])),
+        dict.fromkeys(slide_rates(joined, joined[["normal"]])),
     ]
     return {canonical(key) for metrics in keys for key in metrics}
 

@@ -55,6 +55,7 @@ from postprocessing.breakdowns import (
     group_rates,
     positive_on_safe_categories,
     shortcut_groups,
+    slide_rates,
 )
 from postprocessing.metrics import (
     AVERAGEABLE_PREFIXES,
@@ -249,7 +250,7 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             ).assign(slide_class=lambda s: s["slide"].map(classes))
             inputs += [{"fold": fold} | row for row in files]
 
-        within, aurocs, shortcut, breakdown = {}, {}, {}, {}
+        within, aurocs, shortcut, shortcut_slides, breakdown = {}, {}, {}, {}, {}
         for fold, j in joined.items():
             for name in rules:
                 aurocs[fold, name] = slide_aurocs(
@@ -258,9 +259,9 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
                 within[fold, name] = pooled_metrics(
                     j, SET + name, classes
                 ) | median_auroc(aurocs[fold, name])
-                shortcut[fold, name] = group_rates(
-                    j, shortcut_groups(j, SET + name, classes)
-                )
+                normal_groups = shortcut_groups(j, SET + name, classes)
+                shortcut[fold, name] = group_rates(j, normal_groups)
+                shortcut_slides[fold, name] = slide_rates(j, normal_groups)
             groups = category_groups(
                 _tissues(j, list(tissues)), j["slide"], classes, categories
             )
@@ -378,6 +379,13 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             ),
             "within_slide/slides": pd.concat(aurocs, names=["fold", "definition"]),
             "shortcut/per_fold": shortcut_table,
+            "shortcut/slides": _with_rule(
+                pd.concat(
+                    shortcut_slides, names=["fold", "definition", "group", "slide"]
+                ),
+                "definition",
+                rules,
+            ),
             "breakdowns/per_fold": _with_rule(
                 pd.concat(breakdown, names=["fold", "category", "tissue"]),
                 "tissue",

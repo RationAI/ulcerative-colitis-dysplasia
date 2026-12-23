@@ -347,6 +347,37 @@ def test_python_m_postprocessing_evaluate_on_the_validation_folds(
     # (b) at 2000 um: s02's normal tiles are at 1000 um, p01's "far" one is in
     strict = shortcut.loc[(0, "strict_distance"), "n_tiles"]
     assert strict[["normal_in_positive", "normal_in_safe"]].tolist() == [1, 0]
+    # §5 per slide: p04's normal tiles are 0.75 and 0.2 (float32), none at
+    # 0.8 of fold 1
+    index = ["fold", "definition", "group", "slide"]
+    shortcut_slides = tables["shortcut/slides"].set_index(index)
+    assert shortcut_slides.loc[
+        (1, "normal", "normal_in_positive", "p04")
+    ].to_dict() == {
+        "n_tiles": 2,
+        "median_score": pytest.approx(0.475),
+        "fraction_above_threshold": 0.0,
+        "rule": "normal >= 0.999999999",
+    }
+    s02 = shortcut_slides.loc[(0, "normal", "normal_in_safe", "s02")]
+    assert s02["median_score"] == pytest.approx(0.2)
+    assert s02["fraction_above_threshold"] == 1 / 3  # 0.75 of 0.75, 0.2, 0.2
+    # no row for a slide without tiles in the group: (b) has none on p04
+    assert (
+        1,
+        "strict_distance",
+        "normal_in_positive",
+    ) not in shortcut_slides.index.droplevel("slide")
+    for key, row in shortcut.iterrows():
+        rows = shortcut_slides[shortcut_slides.index.droplevel("slide") == key]
+        assert len(rows) == row["n_slides"], key
+        assert rows["n_tiles"].sum() == row["n_tiles"], key
+        assert set(rows["rule"]) <= {row["rule"]}, key
+        if row["n_tiles"]:
+            weighted = (rows["fraction_above_threshold"] * rows["n_tiles"]).sum()
+            assert weighted / row["n_tiles"] == pytest.approx(
+                row["fraction_above_threshold"]
+            ), key
 
     breakdown = tables["breakdowns/per_fold"].set_index(["fold", "category", "tissue"])
     # p04's carcinoma tile, named and in the aggregate the labels excluded
