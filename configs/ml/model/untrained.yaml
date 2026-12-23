@@ -1,0 +1,11 @@
+# The untrained-heads null of the shuffled-label check (protocol §9): n_heads
+# untrained linear heads, head k built after torch.manual_seed(k), over the
+# scaler of a real run's checkpoint. Everything else as linear.
+defaults:
+  - /ml/model/linear@_here_
+  - _self_
+
+_target_: ml.model.UntrainedHeads
+n_heads: 50
+decode_head:
+  _partial_: true # UntrainedHeads builds each head itself

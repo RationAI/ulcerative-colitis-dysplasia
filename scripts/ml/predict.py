@@ -3,7 +3,9 @@ from kube_jobs import storage, submit_job
 
 # Tile predictions of one trained model (one checkpoint per model variant);
 # add data/predict=test_preliminary to predict test_preliminary instead of
-# the model's validation fold.
+# the model's validation fold. A shuffled-label checkpoint needs
+# data.train.shuffle_seed=<n> of its training. +experiment=ml/predict/untrained
+# with a real linear checkpoint scores the untrained heads (protocol §9).
 submit_job(
     job_name="ulcerative-colitis-dysplasia-ml-predict-...",
     username="adryana-kachalavova",

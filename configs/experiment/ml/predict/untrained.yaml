@@ -1,0 +1,25 @@
+# @package _global_
+# The untrained-heads null of the shuffled-label check (protocol §9) over the
+# scaler of a real linear checkpoint, one parquet per slide under untrained/,
+# with x, y, head_0..head_<n_heads - 1>; never a prediction file:
+#   python -m ml +experiment=ml/predict/untrained checkpoint=<real ckpt>
+#   data.train.val_fold=<fold of the model> data.train.cache_dir=<dir>
+#   data.num_workers=<n>
+defaults:
+  - /experiment/ml/predict/linear
+  - override /ml/model@model: untrained
+  - _self_
+
+trainer:
+  callbacks:
+    predictions:
+      artifact_path: untrained
+
+metadata:
+  run_name: "HunCRC ${metadata.hyperparams.head} untrained heads fold ${data.train.val_fold}"
+  description: >-
+    ${model.n_heads} untrained ${metadata.hyperparams.head} heads over the
+    scaler of the HunCRC ${metadata.hyperparams.head} classifier of validation
+    fold ${data.train.val_fold}, the null of the shuffled-label check.
+  hyperparams:
+    n_heads: ${model.n_heads}
