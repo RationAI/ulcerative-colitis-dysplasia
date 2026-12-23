@@ -1,0 +1,3 @@
+# Extra reviewer: requested automatically when a PR is marked ready.
+# Approval still comes from dp-reviewers (1 required), see RationAI/admin.
+* @Adames4
