@@ -72,7 +72,7 @@ STAGE_COLUMNS = {
     *("tissue", "grade", "aggregation", "slide_class", "rule"),
     *("topic", "note", "uri", "file", "sha256", "threshold", "applied", "dtype"),
     *("estimate", "low", "high", "n_valid", "n_resamples"),
-    *("n_positive", "n_safe", "n_other"),
+    *("n_positive", "n_safe", "n_other", "n_unlabelled"),
     "n_tiles_in_several_grades",
 }
 #: MLflow names that show a metric under another name

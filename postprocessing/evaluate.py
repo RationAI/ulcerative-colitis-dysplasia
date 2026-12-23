@@ -24,7 +24,9 @@ IBD-49 found that 0.993 there was a shortcut through the slide type.
 
 The pass conditions come with it (PR 4b): the within-slide metric (§4) for
 normal and every strict normal definition in config, none of them primary;
-the shortcut test (§5), without a verdict, as its pass limit is open (§13);
+the shortcut test (§5), without a verdict, as its pass limit is open (§13),
+with carcinoma against normal tiles of the same slides as its last part (a
+fold without a slide with both has no value there, so that CI is NaN);
 and the breakdowns by slide category and tissue (§11). The ``notes`` table
 says how to read them. Slides of a safe category with dysplasia tiles are
 listed on their own: that is a finding, not noise.
@@ -82,10 +84,20 @@ from postprocessing.within_slide import median_auroc, pooled_metrics, slide_auro
 EVALUATION_SPLITS = ("train", "test_preliminary")
 #: the split whose fold models predict their own validation fold
 OUT_OF_FOLD = "train"
-#: the slide classes resampled by the bootstrap, as B-E
-STRATA = ("positive", "safe", "other")
+#: the slide classes resampled by the bootstrap: B-E's, and the unlabelled
+#: slides, which the carcinoma part of the shortcut test reads
+STRATA = ("positive", "safe", "other", "unlabelled")
 #: column prefixes of the normal sets and the tissues on the joined tiles
 SET, TISSUE = "set:", "tissue:"
+#: column of the shortcut test's carcinoma tiles on the joined tiles
+CARCINOMA = "shortcut:carcinoma"
+#: the shortcut groups whose fraction above the threshold goes to MLflow
+SHORTCUT_HEADLINE = (
+    "normal_in_positive",
+    "normal_in_safe",
+    "carcinoma_with_normal",
+    "normal_with_carcinoma",
+)
 #: the §11 tissue of the tiles labelled dysplasia
 DYSPLASIA = "dysplasia"
 #: how to read the PR 4b tables, written next to them
@@ -93,7 +105,15 @@ NOTES = {
     "normal_sets": "Every strict normal set is a subset of normal, so its smaller"
     " n is expected. No definition is the primary one: that decision is open.",
     "shortcut": "No verdict: the pass limit of the shortcut test is open for the"
-    " pathologists (protocol §13).",
+    " pathologists (protocol §13). In MLflow, n_folds next to a fraction counts the"
+    " folds with a value: the mean leaves out a fold without tiles in the group.",
+    "shortcut_carcinoma": "carcinoma_with_normal and normal_with_carcinoma take only"
+    " the slides with both, of every class but excluded, so adenoma and CRC slides"
+    " without LG/HG (unlabelled) count too. A carcinoma tile is one that one of the"
+    " shortcut_carcinoma columns covers fully; a tile both normal and carcinoma is"
+    " carcinoma only, and a slide has both only after that. A fold without such a"
+    " slide has no value: the MLflow mean is over the other folds (n_folds), and the"
+    " CI is NaN, as the bootstrap's mean over the folds is.",
     "breakdowns": "excluded_class takes any coverage > 0 of the classes the labels"
     " exclude, lymphovascular_invasion too; a named tissue takes the tiles one of its"
     " columns covers fully, over whatever area the tiling measured that column on."
@@ -185,6 +205,7 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
         )
         for name, rule in config.tissues.items()
     }
+    carcinoma = TissueRule(columns=tuple(config.shortcut_carcinoma.columns))
     if {DYSPLASIA, NORMAL} & set(tissues):
         raise ValueError(f"a tissue cannot be named {DYSPLASIA!r} or {NORMAL!r}")
     rules = normal_rules(config.normal, strict)
@@ -196,6 +217,7 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
     read = {config.normal, *coverage}
     read |= {c for rule in strict.values() for c in rule.columns}
     read |= {c for rule in tissues.values() for c in rule.columns}
+    read |= set(carcinoma.columns)
     tiles = label_tile_table(config.split, tiles, slides, labels)
     tiles = tiles.select_columns(
         ["slide_id", "x", "y", "label", "reason", *sorted(read)]
@@ -205,6 +227,7 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             tiles,
             normal_sets(tiles, config.normal, strict).add_prefix(SET),
             tissue_sets(tiles, tissues).add_prefix(TISSUE),
+            tissue_sets(tiles, {CARCINOMA: carcinoma}),
         ],
         axis=1,
     )
@@ -259,7 +282,7 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
                 within[fold, name] = pooled_metrics(
                     j, SET + name, classes
                 ) | median_auroc(aurocs[fold, name])
-                normal_groups = shortcut_groups(j, SET + name, classes)
+                normal_groups = shortcut_groups(j, SET + name, CARCINOMA, classes)
                 shortcut[fold, name] = group_rates(j, normal_groups)
                 shortcut_slides[fold, name] = slide_rates(j, normal_groups)
             groups = category_groups(
@@ -291,7 +314,7 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
                     # AUPRC is never averaged, so its CI is per fold
                     per_fold[f"{prefix}/fold_{fold}/auprc"] = float(pooled["auprc"])
                     rates = group_rates(
-                        drawn, shortcut_groups(drawn, SET + name, classes)
+                        drawn, shortcut_groups(drawn, SET + name, CARCINOMA, classes)
                     )
                     for group, row in rates.iterrows():
                         for key in _averageable(row.to_dict()):
@@ -458,12 +481,13 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
         for fold, row in rows.iterrows():
             for key in ("auprc", "prevalence", "n_slides", "n_pos", "n_neg"):
                 headline[f"{prefix}/{key}/fold_{fold}"] = row[key]
-        for group in ("normal_in_positive", "normal_in_safe"):
+        for group in SHORTCUT_HEADLINE:
             key = f"shortcut/{name}/{group}/fraction_above_threshold"
             fractions = shortcut_table.xs((name, group), level=("definition", "group"))
             headline[f"{key}/mean"] = fractions["fraction_above_threshold"].mean()
             headline[f"{key}/ci_low"] = ci.loc[key, "low"]
             headline[f"{key}/ci_high"] = ci.loc[key, "high"]
+            headline[f"{key}/n_folds"] = fractions["fraction_above_threshold"].count()
     headline["slide/n_positive_on_safe_category"] = len(positive_on_safe)
     logger.log_metrics({k: float(v) for k, v in headline.items()})
 
