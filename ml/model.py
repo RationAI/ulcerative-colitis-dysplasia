@@ -163,9 +163,12 @@ class UntrainedHeads(TileClassifier):
     """``n_heads`` untrained decode heads over the scaler of a real checkpoint.
 
     The null of the shuffled-label check (protocol §9). Head k is
-    ``decode_head()`` built after ``torch.manual_seed(k)`` in a forked RNG, so
-    it depends on k alone, not on ``seed_everything``, and the global RNG is
-    left as it was. The heads live in ``heads``; ``decode_head`` is empty.
+    ``decode_head()`` built after ``torch.manual_seed(k)`` in a forked CPU RNG,
+    so it depends on k alone, not on ``seed_everything``, and the CPU generator
+    is left as it was. ``torch.manual_seed`` also seeds CUDA and the other
+    accelerators, which the fork does not restore: their generators end
+    seeded with ``n_heads - 1``. The heads live in ``heads``; ``decode_head``
+    is empty.
     Loading is not strict, because the checkpoint's learned ``decode_head``
     has no counterpart: only ``mean``, ``scale`` and the unused ``pos_weight``
     load, the heads keep their initial weights, and without a scaler in the

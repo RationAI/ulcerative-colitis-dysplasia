@@ -534,7 +534,7 @@ def test_the_heads_differ_and_each_is_its_own_seed(tmp_path: Path) -> None:
     torch.manual_seed(123)
     state = torch.get_rng_state()
     first = _heads()
-    assert torch.equal(torch.get_rng_state(), state)  # the global RNG is left
+    assert torch.equal(torch.get_rng_state(), state)  # the CPU generator is left
     seed_everything(7)
     second = _heads()  # seed_everything changes nothing
     for a, b in zip(first.heads, second.heads, strict=True):
