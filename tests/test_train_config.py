@@ -349,7 +349,9 @@ def test_the_val_side_takes_the_shuffle_seed_of_the_train_side(
     assert "shuffle_seed" not in data.predict  # predicting reads no labels
 
 
-@pytest.mark.parametrize("experiment", ["train/linear", "train/mlp", "predict/linear"])
+@pytest.mark.parametrize(
+    "experiment", ["train/linear", "train/mlp", "predict/linear", "predict/mlp"]
+)
 def test_a_shuffled_run_says_so_in_its_name(experiment: str) -> None:
     import ml.__main__  # noqa: F401  # registers the run-name resolvers
 

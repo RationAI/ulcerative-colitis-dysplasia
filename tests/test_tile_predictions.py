@@ -230,8 +230,9 @@ def test_python_m_ml_predicts_with_the_trained_checkpoint(tmp_path: Path) -> Non
         )
 
 
+@pytest.mark.parametrize("n_heads", [50, 1])  # one head: still head_0
 def test_untrained_heads_are_written_one_column_per_head(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_heads: int
 ) -> None:
     from copy import deepcopy
 
@@ -253,7 +254,7 @@ def test_untrained_heads_are_written_one_column_per_head(
         enable_progress_bar=False,
         enable_model_summary=False,
     )
-    heads = _heads()
+    heads = _heads(n_heads)
     trainer.predict(heads, datamodule=data, ckpt_path=ckpt)  # one pass
 
     client = MlflowClient(tracking)
@@ -264,7 +265,7 @@ def test_untrained_heads_are_written_one_column_per_head(
     )
     files = {p.stem: pd.read_parquet(p) for p in local.iterdir()}
     assert set(files) == {d.slide for d in data.predict.datasets} == {"103", "104"}
-    columns = ["x", "y", *(f"head_{k}" for k in range(50))]
+    columns = ["x", "y", *(f"head_{k}" for k in range(n_heads))]
     # head k on its own: a TileClassifier with that head and the same scaler
     singles = []
     for head in heads.heads:
@@ -290,7 +291,7 @@ def test_untrained_heads_are_written_one_column_per_head(
         y = torch.cat([b[1]["y"] for b in batches]).tolist()
         with torch.no_grad():
             # each head's logits on its own, then the sigmoid of each batch's
-            # (batch, 50) block, as the model takes it: torch's sigmoid of a
+            # (batch, n_heads) block, as the model takes it: torch's sigmoid of a
             # block of another shape can differ in the last bit (1 ulp)
             alone = torch.cat(
                 [
@@ -299,11 +300,12 @@ def test_untrained_heads_are_written_one_column_per_head(
                 ]
             )
         expected = pd.DataFrame(
-            {"x": x, "y": y} | {f"head_{k}": alone[:, k].numpy() for k in range(50)}
+            {"x": x, "y": y}
+            | {f"head_{k}": alone[:, k].numpy() for k in range(n_heads)}
         )
         joined = table.merge(expected, on=["x", "y"], suffixes=("", "_alone"))
         assert len(joined) == len(table) == len(expected)
-        for k in range(50):
+        for k in range(n_heads):
             np.testing.assert_array_equal(
                 joined[f"head_{k}"], joined[f"head_{k}_alone"]
             )

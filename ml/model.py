@@ -99,7 +99,7 @@ class TileClassifier(LightningModule):
     def _shuffle_seed(self) -> int | None:
         """``data.train.shuffle_seed``; missing is null."""
         seed = self._train_config().get("shuffle_seed")
-        # an int, not an OmegaConf node: the checkpoint loads with weights_only
+        # int(): a quoted '3' or a 3.0 override is the seed 3, as saved
         return None if seed is None else int(seed)
 
     def _val_fold(self) -> int:
