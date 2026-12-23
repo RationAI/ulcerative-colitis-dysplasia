@@ -198,6 +198,37 @@ def test_python_m_ml_predicts_with_the_trained_checkpoint(tmp_path: Path) -> Non
     for table in files.values():
         assert table["prediction"].between(0, 1).all()
 
+    # the untrained heads (protocol §9) over the scaler of the same checkpoint
+    run(
+        "+experiment=ml/predict/untrained",
+        f"checkpoint={checkpoint}",
+        "metadata.experiment_name=untrained",
+    )
+    untrained = client.get_experiment_by_name("untrained")
+    assert untrained is not None
+    (heads,) = client.search_runs([untrained.experiment_id])
+    assert heads.info.status == "FINISHED"
+    assert heads.info.run_name == "HunCRC linear untrained heads fold 1"
+    assert heads.data.params["n_heads"] == "50"
+    logged = [a.path for a in client.list_artifacts(heads.info.run_id)]
+    assert "untrained" in logged and "predictions" not in logged
+    local = Path(
+        client.download_artifacts(
+            heads.info.run_id, "untrained", str(tmp_path / "heads")
+        )
+    )
+    head_files = {p.stem: pd.read_parquet(p) for p in local.iterdir()}
+    assert set(head_files) == set(files)
+    columns = ["x", "y", *(f"head_{k}" for k in range(50))]
+    for slide, table in head_files.items():
+        assert list(table.columns) == columns
+        real = files[slide]
+        # the same tiles as the real model's predictions, joined on (x, y)
+        assert len(table) == len(real)
+        assert set(zip(table["x"], table["y"], strict=True)) == set(
+            zip(real["x"], real["y"], strict=True)
+        )
+
 
 def test_untrained_heads_are_written_one_column_per_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
