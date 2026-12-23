@@ -17,7 +17,7 @@ from ml.data import DataModule
 from ml.data.datasets.embeddings import SlideEmbeddings, fit_scaler
 from ml.model import TileClassifier, UntrainedHeads
 from ml.modeling.decode_head import EmbeddingClassifier
-from tests.test_data_module import DIM, _data_module, _slides, _write_split
+from tests.test_data_module import DIM, URIS, _data_module, _slides, _write_split
 
 
 def _model(class_weighting: bool = True, hidden_dims: tuple[int, ...] = ()) -> Any:
@@ -337,8 +337,10 @@ class PredictRecorder(Callback):
         self.batches += 1
 
 
-def _cv_data(tmp_path: Path, seed: int | None) -> DataModule:
-    """Val fold 1 of a split without mixed slides, so its labels can be shuffled."""
+def _cv_data(
+    tmp_path: Path, seed: int | None, val_fold: int = 1, *overrides: str
+) -> DataModule:
+    """A val fold of a split without mixed slides, so its labels can be shuffled."""
     from tests.test_embeddings import CV_CASES, CV_SLIDES
     from tests.test_embeddings import _write_split as write_cases
 
@@ -349,26 +351,34 @@ def _cv_data(tmp_path: Path, seed: int | None) -> DataModule:
         else write_cases(root, CV_CASES, DIM, None, CV_SLIDES)
     )
     value = "null" if seed is None else seed
-    return _data_module(uri, tmp_path / "hf", 1, 3, f"data.train.shuffle_seed={value}")
+    return _data_module(
+        uri,
+        tmp_path / "hf",
+        val_fold,
+        3,
+        f"data.train.shuffle_seed={value}",
+        f"{URIS}.test_preliminary={uri}",
+        *overrides,
+    )
 
 
-def _cv_checkpoint(tmp_path: Path, seed: int | None) -> Path:
+def _cv_checkpoint(tmp_path: Path, seed: int | None, val_fold: int = 1) -> Path:
     trainer = _trainer(tmp_path)
-    trainer.fit(_model(), datamodule=_cv_data(tmp_path, seed))
-    trainer.save_checkpoint(tmp_path / f"seed_{seed}.ckpt")
-    return tmp_path / f"seed_{seed}.ckpt"
+    trainer.fit(_model(), datamodule=_cv_data(tmp_path, seed, val_fold))
+    trainer.save_checkpoint(tmp_path / f"seed_{seed}_fold_{val_fold}.ckpt")
+    return tmp_path / f"seed_{seed}_fold_{val_fold}.ckpt"
 
 
 _MISSING = object()
 
 
-def _rewritten(ckpt: Path, seed: object) -> Path:
-    """A copy of ``ckpt`` with another shuffle_seed, or without the key."""
+def _rewritten(ckpt: Path, seed: object, key: str = "shuffle_seed") -> Path:
+    """A copy of ``ckpt`` with another value of ``key``, or without the key."""
     checkpoint = torch.load(ckpt, weights_only=True)
     if seed is _MISSING:
-        del checkpoint["shuffle_seed"]
+        del checkpoint[key]
     else:
-        checkpoint["shuffle_seed"] = seed
+        checkpoint[key] = seed
     path = ckpt.with_name(f"rewritten_{ckpt.name}")
     torch.save(checkpoint, path)
     return path
@@ -550,3 +560,78 @@ def test_the_heads_differ_and_each_is_its_own_seed(tmp_path: Path) -> None:
         built = first.heads[k].state_dict()
         assert built.keys() == alone.state_dict().keys()
         assert all(torch.equal(built[n], v) for n, v in alone.state_dict().items())
+
+
+# --- the fold of a checkpoint -------------------------------------------------------
+
+
+def _fold_message(saved: int, configured: int) -> str:
+    return re.escape(
+        f"trained with val_fold={saved}, the config has data.train.val_fold="
+        f"{configured}: set data.train.val_fold={saved} to use this checkpoint"
+    )
+
+
+@pytest.mark.parametrize("kind", ["classifier", "heads"])
+@pytest.mark.parametrize("fold", [0, 3])
+def test_a_checkpoint_records_its_val_fold_and_loads_with_it(
+    tmp_path: Path, fold: int, kind: str
+) -> None:
+    ckpt = _cv_checkpoint(tmp_path, None, fold)
+    saved = torch.load(ckpt, weights_only=True)["val_fold"]  # plain types only
+    assert saved == fold and type(saved) is int
+    recorder = PredictRecorder()
+    model = _model() if kind == "classifier" else _heads()
+    _trainer(tmp_path, callbacks=[recorder]).predict(
+        model, datamodule=_cv_data(tmp_path, None, fold), ckpt_path=ckpt
+    )
+    assert recorder.batches > 0
+
+
+@pytest.mark.parametrize("kind", ["classifier", "heads"])
+@pytest.mark.parametrize("predict", ["val_fold", "test_preliminary"])
+@pytest.mark.parametrize(("saved", "configured"), [(0, 1), (1, 0)])
+def test_predict_refuses_a_checkpoint_of_another_fold(
+    tmp_path: Path, saved: int, configured: int, predict: str, kind: str
+) -> None:
+    ckpt = _cv_checkpoint(tmp_path, None, saved)
+    data = _cv_data(tmp_path, None, configured, f"data/predict={predict}")
+    recorder = PredictRecorder()
+    model = _model() if kind == "classifier" else _heads()
+    with pytest.raises(ValueError, match=_fold_message(saved, configured)):
+        _trainer(tmp_path, callbacks=[recorder]).predict(
+            model, datamodule=data, ckpt_path=ckpt
+        )
+    assert recorder.batches == 0  # nothing predicted, so nothing written
+
+
+@pytest.mark.parametrize("stage", ["validate", "fit"])
+@pytest.mark.parametrize(("saved", "configured"), [(0, 1), (1, 0)])
+def test_validate_and_a_resumed_fit_refuse_another_fold(
+    tmp_path: Path, stage: str, saved: int, configured: int
+) -> None:
+    ckpt = _cv_checkpoint(tmp_path, None, saved)
+    data = _cv_data(tmp_path, None, configured)
+    model = _model()
+    before = model.decode_head.proj.weight.detach().clone()
+    learned = torch.load(ckpt, weights_only=True)["state_dict"]
+    assert not torch.equal(learned["decode_head.proj.weight"], before)
+    with pytest.raises(ValueError, match=_fold_message(saved, configured)):
+        getattr(_trainer(tmp_path, max_epochs=2), stage)(
+            model, datamodule=data, ckpt_path=ckpt
+        )
+    # refused before the weights load
+    assert torch.equal(model.decode_head.proj.weight, before)
+
+
+@pytest.mark.parametrize("kind", ["classifier", "heads"])
+def test_a_checkpoint_without_a_val_fold_is_refused(tmp_path: Path, kind: str) -> None:
+    ckpt = _rewritten(_cv_checkpoint(tmp_path, None), _MISSING, "val_fold")
+    assert "val_fold" not in torch.load(ckpt, weights_only=True)
+    recorder = PredictRecorder()
+    model = _model() if kind == "classifier" else _heads()
+    with pytest.raises(ValueError, match="does not record its val_fold"):
+        _trainer(tmp_path, callbacks=[recorder]).predict(
+            model, datamodule=_cv_data(tmp_path, None), ckpt_path=ckpt
+        )
+    assert recorder.batches == 0

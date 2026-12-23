@@ -45,6 +45,10 @@ class TileClassifier(LightningModule):
     (protocol §9), and loading it (predict, validate, a resumed fit) needs the
     same value in the config, so predictions of a shuffled-label model are
     never logged as a real run's. A checkpoint without the key is a real run.
+    It also records ``data.train.val_fold``, and loading it needs the same
+    fold, ``data/predict=test_preliminary`` included, so a fold's predictions
+    always come from that fold's model. A checkpoint without the fold is
+    refused, because its fold is unknown.
     """
 
     mean: Tensor
@@ -87,15 +91,24 @@ class TileClassifier(LightningModule):
             w_neg, w_pos = class_weights(train)
             cast("Tensor", self.criterion.pos_weight).fill_(w_pos / w_neg)
 
-    def _shuffle_seed(self) -> int | None:
-        """``data.train.shuffle_seed`` of the attached DataModule; missing is null."""
+    def _train_config(self) -> Any:
+        """``data.train`` of the attached DataModule."""
         data = cast("DataModule", self.trainer.datamodule)  # type: ignore[attr-defined]
-        seed = data.datasets["train"].get("shuffle_seed")
+        return data.datasets["train"]
+
+    def _shuffle_seed(self) -> int | None:
+        """``data.train.shuffle_seed``; missing is null."""
+        seed = self._train_config().get("shuffle_seed")
         # an int, not an OmegaConf node: the checkpoint loads with weights_only
         return None if seed is None else int(seed)
 
+    def _val_fold(self) -> int:
+        """``data.train.val_fold``, the fold the model was not trained on."""
+        return int(self._train_config()["val_fold"])
+
     def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         checkpoint["shuffle_seed"] = self._shuffle_seed()
+        checkpoint["val_fold"] = self._val_fold()
 
     def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         # called before the weights load, so nothing runs on a mismatch
@@ -105,6 +118,18 @@ class TileClassifier(LightningModule):
                 f"the checkpoint was trained with shuffle_seed={_yaml(saved)}, "
                 f"the config has data.train.shuffle_seed={_yaml(configured)}: "
                 f"set data.train.shuffle_seed={_yaml(saved)} to use this checkpoint"
+            )
+        if "val_fold" not in checkpoint:
+            raise ValueError(
+                "the checkpoint does not record its val_fold, so its fold is "
+                "unknown: use a checkpoint that records it"
+            )
+        saved_fold, fold = checkpoint["val_fold"], self._val_fold()
+        if saved_fold != fold:
+            raise ValueError(
+                f"the checkpoint was trained with val_fold={saved_fold}, "
+                f"the config has data.train.val_fold={fold}: "
+                f"set data.train.val_fold={saved_fold} to use this checkpoint"
             )
 
     def _check_scaler(self) -> None:
