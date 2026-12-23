@@ -246,12 +246,23 @@ def test_python_m_postprocessing_evaluate_on_the_validation_folds(
     # fold 0 at 0.6: three positives and the 0.75 negative of s02 called, F1 = 6 / 7;
     # fold 1 at 0.8: two HG called of three positives, nothing else: F1 = 4 / 5
     assert tiles.loc[0, "f1"] == 6 / 7 and tiles.loc[1, "f1"] == 0.8
+    # §6 at the same thresholds
+    assert tiles["sensitivity_at_threshold"].to_dict() == {0: 1.0, 1: 2 / 3}
+    assert tiles["specificity_at_threshold"].to_dict() == {0: 4 / 5, 1: 1.0}
     summary = tables["tiles/summary"].set_index("Unnamed: 0")
     assert "auroc" in summary and "auprc" not in summary and "f1" not in summary
 
     pooled = tables["grades/pooled"].set_index("Unnamed: 0")
     assert pooled.loc["HG", "n_pos"] == 3 and pooled.loc["LG", "n_pos"] == 3
     assert pooled.loc["LG+HG", "n_neg"] == 10
+    # each tile at its own fold's threshold: the LG of p04 (0.7) misses 0.8 of
+    # fold 1; the negatives are the same for every grade
+    assert pooled["sensitivity_at_threshold"].to_dict() == {
+        "LG": 2 / 3,
+        "HG": 1.0,
+        "LG+HG": 5 / 6,
+    }
+    assert (pooled["specificity_at_threshold"] == 9 / 10).all()
 
     slides = tables["slides/per_fold"]
     assert set(slides["aggregation"]) == {
@@ -275,6 +286,11 @@ def test_python_m_postprocessing_evaluate_on_the_validation_folds(
 
     ci = tables["bootstrap"].set_index("Unnamed: 0")
     assert {"tile/auroc", "slide/max/auroc", "grade_pooled/HG/auroc"} <= set(ci.index)
+    assert {
+        f"{prefix}/{key}"
+        for prefix in ("tile", "grade_pooled/HG")
+        for key in ("sensitivity_at_threshold", "specificity_at_threshold")
+    } <= set(ci.index)
     assert (ci["n_resamples"] == 20).all()
     assert (ci[["n_positive", "n_safe"]] == 2).all().all()
     assert not {"n_excluded", "n_unlabelled"} & set(ci.columns)  # never resampled
@@ -292,6 +308,8 @@ def test_python_m_postprocessing_evaluate_on_the_validation_folds(
     assert metrics["tile/f1/fold_1"] == 0.8
     assert "slide/max/auroc/ci_high" in metrics
     assert not any(k.startswith("tile/auroc/") for k in metrics)
+    # §6 at the threshold: tables and bootstrap only, no MLflow headline
+    assert not any(k.startswith(("tile/", "grade")) and "_at_thr" in k for k in metrics)
 
     # PR 4b: within-slide (§4), shortcut (§5), breakdowns (§11)
     within = tables["within_slide/per_fold"].set_index(["fold", "definition"])

@@ -31,6 +31,7 @@ AVERAGEABLE = {
     # prevalence-free
     "auroc": True,
     "sensitivity_at_spec_<s>": True,
+    "sensitivity_at_threshold": True,
     "specificity_at_threshold": True,
     "auroc_slide_median": True,
     "fraction_above_threshold": True,

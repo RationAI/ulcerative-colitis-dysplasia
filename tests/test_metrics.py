@@ -6,7 +6,12 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.metrics import average_precision_score, f1_score, roc_auc_score
+from sklearn.metrics import (
+    average_precision_score,
+    f1_score,
+    recall_score,
+    roc_auc_score,
+)
 
 from ml.data.datasets.labels import REASONS
 from postprocessing.aggregations import SCORES
@@ -401,6 +406,19 @@ def test_a_tile_exactly_at_the_float32_threshold_is_called_dysplasia() -> None:
     # 0.7 is not a float32: compared in float64 the 0.7 tile would fall below
     target, score = _target_score([0.7], [0.1])
     assert binary_metrics(target, score, SPECS, threshold=0.7)["f1"] == 1.0
+    metrics = binary_metrics(*_target_score([0.7], [0.7]), SPECS, threshold=0.7)
+    assert metrics["sensitivity_at_threshold"] == 1.0
+    assert metrics["specificity_at_threshold"] == 0.0  # the negative is called too
+
+
+def test_sensitivity_and_specificity_at_the_threshold_are_sklearns() -> None:
+    # protocol §6; at 0.6: positives 0.92, 0.97, 0.99 and negatives from 0.65 up
+    target, score = _target_score(POS, NEG)
+    metrics = binary_metrics(target, score, SPECS, threshold=0.6)
+    called = score >= np.float32(0.6)
+    assert metrics["sensitivity_at_threshold"] == recall_score(target, called) == 3 / 4
+    assert metrics["specificity_at_threshold"] == 6 / 10
+    assert metrics["specificity_at_threshold"] == recall_score(1 - target, ~called)
 
 
 def test_pooled_tiles_are_called_at_the_threshold_of_their_own_fold() -> None:
@@ -413,12 +431,19 @@ def test_pooled_tiles_are_called_at_the_threshold_of_their_own_fold() -> None:
         min_coverage=0.0,
     )
     assert pooled.loc["LG", "f1"] == 1.0  # one threshold for both would miss a tile
+    assert pooled.loc["LG", "sensitivity_at_threshold"] == 1.0
+    assert pooled.loc["LG", "specificity_at_threshold"] == 1.0
 
 
 def test_a_set_without_a_threshold_has_no_f1_and_no_baseline() -> None:
     for pos in (POS, []):  # also when one class is missing
         metrics = binary_metrics(*_target_score(pos, NEG), SPECS, threshold=None)
-        assert not {"f1", "f1_all_dysplasia"} & set(metrics)
+        assert not {
+            "f1",
+            "f1_all_dysplasia",
+            "sensitivity_at_threshold",
+            "specificity_at_threshold",
+        } & set(metrics)
 
 
 def test_the_threshold_has_no_default() -> None:
