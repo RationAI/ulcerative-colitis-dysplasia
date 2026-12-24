@@ -1,15 +1,15 @@
 # @package _global_
 
-output_dir: ${project_path}/quality_control
+#: Fresh location so master-rerun outputs don't mix with the legacy IBD ones.
+output_dir: ${dataset.project_path}/master_rerun/quality_control
 request_timeout: 18000
 max_concurrent: 5
 
+#: Fields of rationai.types.SlideCheckConfig (QC service API, SDK c7aec12).
 qc_parameters:
-  mask_level: 3
-  sample_level: 1
   check_residual: True
   check_folding: False
-  check_focus: True
+  check_blur: True
   wb_correction: True
 
 

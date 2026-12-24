@@ -1,0 +1,5 @@
+# @package _global_
+
+#: Stratify on the reader-computed slide grade (negative / LG / HG);
+#: the case label is the highest grade in the case.
+stratify_column: grade
