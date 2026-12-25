@@ -657,13 +657,18 @@ def test_without_mixed_slides_the_labels_are_those_of_cddcdf3() -> None:
 
 
 def _received(
-    donor: list[int], n: int, monkeypatch: pytest.MonkeyPatch
+    donor: list[int], n: int, monkeypatch: pytest.MonkeyPatch, reverse: bool = False
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Slide a (``donor``) and b (``n`` negatives, a grid 3 wide) of one fold, swapped."""
+    """Slide a (``donor``) and b (``n`` negatives, a grid 3 wide) of one fold, swapped.
+
+    With ``reverse`` the tile rows go in reversed order.
+    """
     monkeypatch.setattr(np.random, "default_rng", _FixedRng("reversed"))
     tiles, slides = _shuffle_tables(
         [("a", "a", 0, donor), ("b", "b", 0, [0] * n)], width=3
     )
+    if reverse:
+        tiles = tiles.iloc[::-1]
     shuffled = shuffle_slide_labels(tiles, slides, 0)
     return shuffled[shuffled["slide_id"] == "a"], shuffled[shuffled["slide_id"] == "b"]
 
@@ -708,19 +713,67 @@ def test_a_mixed_fraction_leaves_both_classes_to_two_tiles_or_more(
         (0.0, 1, {(448, 0)}),  # a tie in x: by (x, y), y 0 first
     ],
 )
+@pytest.mark.parametrize("reverse", [False, True])
 def test_the_positives_are_the_side_the_direction_points_to(
     theta: float,
     k: int,
     positives: set[tuple[int, int]],
+    reverse: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
         embeddings, "_directions", lambda seed, fold, n: np.full(n, theta)
     )
-    # a 3 x 2 grid takes k of 6 from a donor of 6 tiles, k of them positive
-    _, b = _received([1] * k + [0] * (6 - k), 6, monkeypatch)
+    # a 3 x 2 grid takes k of 6 from a donor of 6 tiles, k of them positive;
+    # reversed rows put (448, 224) before (448, 0), so the tie is not row order
+    _, b = _received([1] * k + [0] * (6 - k), 6, monkeypatch, reverse)
     called = b[b["label"] == 1]
     assert set(zip(called["x"], called["y"], strict=True)) == positives
+
+
+#: cos 0.8 and sin 0.6: (672, 0) and (0, 896) both project on 537.6
+TIE_THETA = float(np.arctan2(3, 4))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_tie_in_the_projection_goes_to_the_smaller_x(
+    reverse: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cos, sin = np.cos(TIE_THETA), np.sin(TIE_THETA)
+    # an exact tie in float, as the code computes it, not only on paper
+    assert 672.0 * cos + 0.0 * sin == 0.0 * cos + 896.0 * sin
+    monkeypatch.setattr(np.random, "default_rng", _FixedRng("reversed"))
+    monkeypatch.setattr(
+        embeddings, "_directions", lambda seed, fold, n: np.full(n, TIE_THETA)
+    )
+    slides = pd.DataFrame(
+        {"id": ["a", "b"], "path": ["/d/a.mrxs", "/d/b.mrxs"], "fold": [0, 0]}
+    )
+    recipient = [(0, 0), (672, 0), (0, 896)]
+    rows = [("a", 0, 0, 1), ("a", 224, 0, 0), ("a", 448, 0, 0)]  # f = 1/3
+    rows += [("b", x, y, 0) for x, y in (recipient[::-1] if reverse else recipient)]
+    tiles = pd.DataFrame(rows, columns=["slide_id", "x", "y", "label"]).astype(
+        {"label": np.int8}
+    )
+    shuffled = shuffle_slide_labels(tiles, slides, 0)
+    # k = floor(1/3 * 3 + 0.5) = 1, and of the two tied tiles x 0 comes first
+    called = shuffled[(shuffled["slide_id"] == "b") & (shuffled["label"] == 1)]
+    assert list(zip(called["x"], called["y"], strict=True)) == [(0, 896)]
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_the_directions_are_a_stream_of_their_own_one_angle_per_slide(
+    seed: int,
+) -> None:
+    for fold in range(5):
+        theta = embeddings._directions(seed, fold, 6)
+        assert ((theta >= 0) & (theta < 2 * np.pi)).all()
+        assert len(set(theta.tolist())) == 6  # not one angle for the whole fold
+        # not the permutation's generator, default_rng([seed, fold])
+        permutation_stream = np.random.default_rng([seed, fold]).uniform(
+            0, 2 * np.pi, 6
+        )
+        assert not np.isin(theta, permutation_stream).any()
 
 
 def test_the_positives_are_one_side_for_every_drawn_direction(
@@ -977,6 +1030,42 @@ def test_the_cap_falls_on_the_new_negatives_of_a_mixed_fraction(tmp_path: Path) 
     slide_111 = {x: label for (s, x), label in _by_tile(side).items() if s == "111"}
     # 2 positives, all kept; 4 new negatives capped to 2
     assert sorted(slide_111.values()) == [0, 0, 1, 1]
+
+
+#: CV_CASES with a 3 x 2 grid on the negative slide 112 (fold 0) at y 10 and
+#: 11: LG on (0, 10) and (1, 11), normal elsewhere, so 112 is mixed and its
+#: tiles differ in x and in y
+CV_GRID_CASES = [
+    *CV_CASES,
+    *(
+        (_tile("s12", x, lowgrade_dysplasia=1.0) | {"y": y}, 1)
+        if (x, y) in {(0, 10), (1, 11)}
+        else (_tile("s12", x, normal=1.0) | {"y": y}, 0)
+        for x in range(3)
+        for y in (10, 11)
+    ),
+]
+
+
+@pytest.mark.usefixtures("hf_cache")
+def test_the_split_takes_the_shuffled_labels_by_x_and_y(tmp_path: Path) -> None:
+    uri = _write_split(tmp_path / "train", CV_GRID_CASES, slides=CV_SLIDES)
+    cache_dir = str(Path(uri).parent / "hf")
+    slides, real = embeddings._load_split("train", uri, CONFIG, cache_dir, 0)
+    key = ["slide_id", "x", "y"]
+    table = real.select_columns([*key, "label"]).to_pandas()
+    slide_table = slides.select_columns(["id", "path", "fold"]).to_pandas()
+    swapped = table.rename(columns={"x": "y", "y": "x"})
+    sensitive = False
+    for seed in range(10):
+        _, shuffled = embeddings._load_split("train", uri, CONFIG, cache_dir, 0, seed)
+        got = shuffled.select_columns([*key, "label"]).to_pandas()
+        expected = shuffle_slide_labels(table, slide_table, seed)
+        pd.testing.assert_frame_equal(got, expected[got.columns])
+        # the check can fail: x and y swapped would give other labels
+        other = shuffle_slide_labels(swapped, slide_table, seed)["label"]
+        sensitive |= not other.equals(expected["label"])
+    assert sensitive
 
 
 @pytest.mark.usefixtures("hf_cache")
