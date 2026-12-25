@@ -75,6 +75,7 @@ from postprocessing.tile_sets import (
     tissue_sets,
 )
 from postprocessing.within_slide import median_auroc, pooled_metrics, slide_aurocs
+from preprocessing.mlflow_status import fail_run_on_error
 
 
 #: the splits the stage evaluates; test_final is refused by check_splits first
@@ -154,6 +155,7 @@ def _summary(per_fold: pd.DataFrame, level: str) -> pd.DataFrame:
 
 @with_cli_args(["+postprocessing=evaluate"])
 @hydra.main(config_path="../configs", config_name="postprocessing", version_base=None)
+@fail_run_on_error  # a run that raises ends FAILED, not FINISHED by MLflow's exit hook
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
     _check_split(config.split)  # before anything is downloaded
