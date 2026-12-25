@@ -509,6 +509,19 @@ def test_python_m_postprocessing_evaluate_on_test_preliminary(tmp_path: Path) ->
     assert "within_slide/all_slides" not in tables
     within = tables["within_slide/per_fold"]
     assert (within[within["definition"] == "normal"]["n_slides"] == 2).all()
+    # the shortcut CI in MLflow is the bootstrap's, low as low and high as high;
+    # here every model scores every slide, so the draws differ and a CI is wide
+    ci = tables["bootstrap"].set_index("Unnamed: 0")
+    metrics, wide = run.data.metrics, []
+    for key in ci.index[ci.index.str.startswith("shortcut/")]:
+        if "/negative_in_safe/" in key:  # not in MLflow
+            continue
+        low, high = ci.loc[key, "low"], ci.loc[key, "high"]
+        assert metrics[f"{key}/ci_low"] == pytest.approx(low, nan_ok=True), key
+        assert metrics[f"{key}/ci_high"] == pytest.approx(high, nan_ok=True), key
+        if low < high and low != pytest.approx(high):
+            wide.append(key)
+    assert wide, "every shortcut CI is a point or NaN: a low/high swap would pass"
     _check_averaging_decisions(run, tables)
 
 

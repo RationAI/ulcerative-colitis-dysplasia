@@ -118,6 +118,19 @@ def test_a_slide_of_a_group_reports_its_size_median_and_fraction_called() -> Non
     ]
 
 
+def test_the_rows_of_a_slide_table_run_group_by_group_in_the_groups_order() -> None:
+    joined = pd.DataFrame(
+        {"slide": ["s2", "s1", "s2", "s1"], "prediction": 0.5, "threshold": 0.5}
+    )
+    groups = pd.DataFrame({"g_b": [True] * 4, "g_a": [True] * 4})
+    assert slide_rates(joined, groups).index.tolist() == [
+        ("g_b", "s1"),
+        ("g_b", "s2"),
+        ("g_a", "s1"),
+        ("g_a", "s2"),
+    ]
+
+
 def test_the_slides_of_a_group_add_up_to_the_group() -> None:
     joined = _joined()
     groups = pd.concat(
