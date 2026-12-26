@@ -1,7 +1,9 @@
 """Statistics of the shuffled-label check -- hand-computed cases only."""
 
 import math
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -109,6 +111,18 @@ def test_a_passes_at_p_exactly_0_05(
     assert result.passed is passed
 
 
+def test_a_fails_with_the_median_outside_even_if_mann_whitney_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        permutation_stats, "mannwhitneyu", lambda *a, **k: SimpleNamespace(pvalue=0.5)
+    )
+    result = untrained_heads_test([0.95] * 19, HEADS)  # above 0.2245 .. 0.6655
+    assert result.p >= permutation_stats.ALPHA
+    assert not result.inside
+    assert not result.passed
+
+
 def test_a_uses_all_19_cvs_and_their_median() -> None:
     # seeds 0..4 alone sit inside the heads; with the other 14 the median is out
     shuffled = [0.45] * 5 + [0.95] * 14
@@ -132,6 +146,38 @@ def test_a_needs_at_least_50_heads_and_no_nan() -> None:
         untrained_heads_test([0.5] * 19, [float("nan"), *HEADS[1:]])
     with pytest.raises(ValueError, match="shuffled CVs"):
         untrained_heads_test([float("nan")] + [0.5] * 18, HEADS)
+
+
+#: 2-D inputs, against the type on purpose
+COLUMN: Any = [[0.5]] * 19
+HEADS_COLUMN: Any = [[h] for h in HEADS]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: permutation_test(0.9, COLUMN),
+        lambda: untrained_heads_test(COLUMN, HEADS),
+        lambda: untrained_heads_test([0.5] * 19, HEADS_COLUMN),
+    ],
+    ids=["B shuffled", "A shuffled", "A heads"],
+)
+def test_a_2d_input_is_an_error(call: Callable[[], object]) -> None:
+    with pytest.raises(ValueError, match="one finite value each"):
+        call()
+
+
+@pytest.mark.parametrize("bad", [math.inf, -math.inf])
+def test_an_infinite_value_is_an_error_at_every_check(bad: float) -> None:
+    with pytest.raises(ValueError, match="shuffled CVs: one finite value each"):
+        permutation_test(0.9, [bad] + [0.5] * 18)
+    with pytest.raises(ValueError, match="untrained heads: one finite value each"):
+        untrained_heads_test([0.5] * 19, [bad, *HEADS[1:]])
+    with pytest.raises(ValueError, match="the real model: one finite value"):
+        permutation_test(bad, [0.5] * 19)
+    per_fold = pd.DataFrame([[0.5, bad, 0.7, 0.8, 0.9]], columns=range(5))
+    with pytest.raises(ValueError, match="one finite value for every run and fold"):
+        fold_means(per_fold)
 
 
 # --- the values per run -------------------------------------------------------------

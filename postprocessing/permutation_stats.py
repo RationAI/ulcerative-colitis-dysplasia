@@ -12,7 +12,8 @@ seeds 0..18, fixed in advance:
   ones, p = (k + 1) / (19 + 1), k the shuffled values at least as good as the
   real one (a tie counts against the real model).
 
-A NaN or a sample of the wrong size is an error, never dropped.
+A value that is not finite (NaN, inf) or a sample of the wrong size is an
+error, never dropped.
 """
 
 from collections.abc import Sequence
@@ -56,7 +57,7 @@ class HeadsTest:
 
 def _values(values: Sequence[float], what: str) -> np.ndarray:
     array = np.asarray(values, dtype=np.float64)
-    if array.ndim != 1 or np.isnan(array).any():
+    if array.ndim != 1 or not np.isfinite(array).all():
         raise ValueError(f"{what}: one finite value each, got {values!r}")
     return array
 
@@ -72,18 +73,19 @@ def fold_means(per_fold: pd.DataFrame) -> pd.Series:
     """One value per run (row): the mean of its folds (columns).
 
     For the untrained heads a row is head k in every fold, so the heads are
-    paired across the folds. A missing fold is an error, not a smaller mean.
+    paired across the folds. A missing or infinite fold is an error, not a
+    smaller or infinite mean.
     """
-    if per_fold.empty or per_fold.isna().to_numpy().any():
-        raise ValueError(f"a value for every run and fold, got\n{per_fold}")
+    if per_fold.empty or not np.isfinite(per_fold.to_numpy(np.float64)).all():
+        raise ValueError(f"one finite value for every run and fold, got\n{per_fold}")
     return per_fold.mean(axis=1)
 
 
 def permutation_test(real: float, shuffled: Sequence[float]) -> PermutationTest:
     """B: p = (k + 1) / (19 + 1), pass at p <= 0.05, so only at k = 0."""
     values = _shuffled(shuffled)
-    if np.isnan(real):
-        raise ValueError("the real model's value is NaN")
+    if not np.isfinite(real):
+        raise ValueError(f"the real model: one finite value, got {real!r}")
     k = int((values >= real).sum())
     p = (k + 1) / (N_SHUFFLED + 1)
     return PermutationTest(real=float(real), k=k, p=p, passed=p <= ALPHA)
