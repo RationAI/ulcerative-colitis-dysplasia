@@ -342,8 +342,14 @@ def test_the_stage_refuses_a_test_preliminary_run_in_place_of_a_fold(
 
 def test_the_stage_needs_one_prediction_run_per_fold(tmp_path: Path) -> None:
     result = _run_stage(tmp_path, _predictions(tmp_path, [0, 1]))
-    assert result.returncode != 0
+    assert result.returncode == 1
     assert "one prediction run per fold of train" in result.stderr
+    # FAILED, not FINISHED by MLflow's exit hook (fail_run_on_error)
+    client = MlflowClient(_tracking(tmp_path))
+    experiment = client.get_experiment_by_name("test")
+    assert experiment is not None
+    (run,) = client.search_runs([experiment.experiment_id])
+    assert run.info.status == "FAILED"
 
 
 @pytest.mark.parametrize(
