@@ -1,7 +1,7 @@
 # @package _global_
 
 max_concurrent: 1
-output_dir: ${project_path}/epithelium_masks/raw
+output_dir: ${dataset.project_path}/epithelium_masks/raw
 mlflow_artifact_path: "epithelium_masks"
 only_missing: true
 
