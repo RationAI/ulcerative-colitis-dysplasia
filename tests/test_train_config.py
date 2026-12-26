@@ -20,7 +20,7 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from ml import _mlflow_compat
-from ml.model import TileClassifier
+from ml.model import TileClassifier, UntrainedHeads
 from tests.test_data_module import DIM, MODEL, _write_split
 
 
@@ -251,6 +251,37 @@ def test_predict_without_a_checkpoint_stops_before_loading_data(
     assert not (tmp_path / "hf").exists()  # the dataset cache was never built
 
 
+def test_a_failed_python_m_ml_run_ends_as_failed(tmp_path: Path) -> None:
+    """A refused run is FAILED in MLflow, not FINISHED.
+
+    Hydra turns the error into sys.exit(1), and MLflow's exit hook would then
+    end the still active run as FINISHED; fail_run_on_error ends it first.
+    """
+    overrides = _smoke_overrides(tmp_path, max_epochs=1)
+    overrides[0] = "+experiment=ml/predict/linear"  # and no checkpoint=
+    tracking = f"sqlite:///{tmp_path / 'mlflow.db'}"  # local, never the server
+    result = subprocess.run(
+        [sys.executable, "-m", "ml", *overrides],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": os.environ.get("HOME", str(tmp_path)),
+            "PYTHONPATH": str(REPO),
+            "MLFLOW_TRACKING_URI": tracking,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "predict needs a trained model: set checkpoint=" in result.stderr
+    client = MlflowClient(tracking)
+    experiment = client.get_experiment_by_name("test")
+    assert experiment is not None
+    (run,) = client.search_runs([experiment.experiment_id])
+    assert run.info.status == "FAILED"
+
+
 def test_reverting_the_falsy_checkpoint_check_to_is_none_is_caught(
     tmp_path: Path,
 ) -> None:
@@ -264,6 +295,9 @@ def test_reverting_the_falsy_checkpoint_check_to_is_none_is_caught(
     """
     shutil.copytree(REPO / "ml", tmp_path / "ml")
     (tmp_path / "configs").symlink_to(REPO / "configs", target_is_directory=True)
+    (tmp_path / "preprocessing").symlink_to(
+        REPO / "preprocessing", target_is_directory=True
+    )
     source = (REPO / "ml" / "__main__.py").read_text(encoding="utf-8")
     mutated = source.replace(
         'config.mode == "predict" and not config.checkpoint',
@@ -293,3 +327,126 @@ def test_reverting_the_falsy_checkpoint_check_to_is_none_is_caught(
     # the path before the datamodule setup, so no cache is built either way)
     assert result.returncode != 0
     assert "predict needs a trained model" not in result.stderr
+    assert "found no path for the best weights" in result.stderr
+
+
+# --- shuffled labels (protocol §9) -------------------------------------------------
+
+
+@pytest.mark.parametrize("experiment", ["linear", "mlp"])
+@pytest.mark.parametrize("seed", [None, 0, 4])
+def test_the_val_side_takes_the_shuffle_seed_of_the_train_side(
+    experiment: str, seed: int | None
+) -> None:
+    given = [] if seed is None else [f"data.train.shuffle_seed={seed}"]
+    config = _compose(experiment, *RUN_INPUTS, *given)
+    data = config.data
+    assert data.train.shuffle_seed == data.val.shuffle_seed == seed
+    assert config.metadata.hyperparams.shuffle_seed == seed
+    # the shuffle changes the labels only: training seed and cap seed stay
+    assert config.seed == data.train.val_fold == 1
+    assert data.train.cap_seed == data.val.cap_seed == 0
+    assert "shuffle_seed" not in data.predict  # predicting reads no labels
+
+
+@pytest.mark.parametrize(
+    "experiment", ["train/linear", "train/mlp", "predict/linear", "predict/mlp"]
+)
+def test_a_shuffled_run_says_so_in_its_name(experiment: str) -> None:
+    import ml.__main__  # noqa: F401  # registers the run-name resolvers
+
+    def names(*overrides: str) -> tuple[str, str]:
+        with initialize_config_dir(config_dir=str(REPO / "configs"), version_base=None):
+            config = compose(
+                "ml",
+                overrides=[f"+experiment=ml/{experiment}", *RUN_INPUTS, *overrides],
+            )
+        return config.metadata.run_name, config.metadata.description
+
+    head = experiment.split("/")[1]
+    real_name, real_description = names()
+    assert real_name == (
+        f"HunCRC {head} predict fold 1"
+        if experiment.startswith("predict")
+        else f"HunCRC {head} fold 1"
+    )  # unchanged by the shuffle_seed key
+    assert real_description.endswith("validation fold 1.")
+    name, description = names("data.train.shuffle_seed=0")  # 0 is a seed, not off
+    assert name == f"{real_name}, shuffled labels seed 0"
+    assert description == f"{real_description[:-1]}, shuffled labels seed 0."
+
+
+# --- untrained heads (protocol §9) --------------------------------------------------
+
+
+def _experiment(experiment: str, *overrides: str) -> DictConfig:
+    import ml.__main__  # noqa: F401  # registers the run-name resolvers
+
+    with initialize_config_dir(config_dir=str(REPO / "configs"), version_base=None):
+        return compose(
+            "ml", overrides=[f"+experiment=ml/{experiment}", *RUN_INPUTS, *overrides]
+        )
+
+
+def test_the_untrained_config_builds_50_linear_heads_of_1536() -> None:
+    config = _experiment("predict/untrained")
+    assert config.mode == "predict"
+    assert config.model.decode_head._partial_ is True
+    model = instantiate(config.model)
+    assert isinstance(model, UntrainedHeads)
+    assert list(model.decode_head.parameters()) == []
+    assert model.mean.shape == (1536,)
+    assert len(model.heads) == 50
+    for head in model.heads:
+        linear = [m for m in head.modules() if isinstance(m, nn.Linear)]
+        assert [(m.in_features, m.out_features) for m in linear] == [(1536, 1)]
+    # everything but the head and n_heads is the linear model's
+    linear_model = _experiment("predict/linear").model
+    for key in ("in_features", "lr", "weight_decay", "class_weighting", "min_std"):
+        assert config.model[key] == linear_model[key], key
+    assert config.model.decode_head.dropout == linear_model.decode_head.dropout
+
+
+def test_untrained_heads_are_written_to_untrained_not_predictions() -> None:
+    callbacks = _experiment("predict/untrained").trainer.callbacks
+    assert callbacks.predictions._target_ == "ml.callbacks.TilePredictions"
+    assert callbacks.predictions.artifact_path == "untrained"
+    for real in ("predict/linear", "predict/mlp"):
+        predictions = _experiment(real).trainer.callbacks.predictions
+        assert predictions.artifact_path == "predictions"
+
+
+def test_the_untrained_run_says_so_in_its_name() -> None:
+    metadata = _experiment("predict/untrained").metadata
+    assert metadata.run_name == "HunCRC linear untrained heads fold 1"
+    assert metadata.description == (
+        "50 untrained linear heads over the scaler of the HunCRC linear "
+        "classifier of validation fold 1, the null of the shuffled-label check."
+    )
+    assert metadata.hyperparams.n_heads == 50
+
+
+@pytest.mark.parametrize(
+    ("experiment", "name", "description"),
+    [
+        ("train/linear", "HunCRC linear fold 1", "validation fold 1."),
+        ("train/mlp", "HunCRC mlp fold 1", "validation fold 1."),
+        (
+            "predict/linear",
+            "HunCRC linear predict fold 1",
+            "Tile predictions of the HunCRC linear classifier of validation fold 1.",
+        ),
+        (
+            "predict/mlp",
+            "HunCRC mlp predict fold 1",
+            "Tile predictions of the HunCRC mlp classifier of validation fold 1.",
+        ),
+    ],
+)
+def test_the_real_run_names_are_unchanged(
+    experiment: str, name: str, description: str
+) -> None:
+    metadata = _experiment(experiment).metadata
+    assert metadata.run_name == name
+    assert metadata.description.endswith(description)
+    assert "n_heads" not in metadata.hyperparams

@@ -15,8 +15,9 @@ from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
-from datasets import Dataset, concatenate_datasets
+from datasets import Dataset, Features, concatenate_datasets
 from rationai.mlkit.data.datasets import MetaTiledSlides, SlidesTilesLoader
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import Dataset as TorchDataset
@@ -109,6 +110,57 @@ def cap_negatives(
     return capped
 
 
+def shuffle_slide_labels(
+    tiles: pd.DataFrame, slides: pd.DataFrame, shuffle_seed: int
+) -> pd.DataFrame:
+    """``tiles`` with the classes of its slides permuted within each fold.
+
+    The shuffled-label check of protocol §9 permutes labels at slide level.
+    ``tiles`` holds ``slide_id`` and ``label`` (1, 0 or -1) of every tile;
+    ``slides`` holds ``id``, ``path`` and ``fold``. A slide's class is the
+    label of its labelled tiles. Within each fold, the slides with at least
+    one labelled tile, in name order (``path`` stem, then ``id``), take a
+    permutation of their classes drawn from ``default_rng([shuffle_seed,
+    fold])``, and every labelled tile takes its slide's new class. Tiles
+    labelled -1 and every other column are kept; ``tiles`` is not changed.
+
+    Raises:
+        ValueError: If a slide has both positive and negative tiles, or a tile
+            belongs to no slide of ``slides``.
+    """
+    names = pd.Series(
+        [Path(path).stem for path in slides["path"]], index=slides["id"].to_numpy()
+    )
+    folds = pd.Series(slides["fold"].to_numpy(), index=slides["id"].to_numpy())
+    unknown = sorted(set(tiles["slide_id"]) - set(names.index))
+    if unknown:
+        raise ValueError(f"tiles of slides not in the slide table: {unknown}")
+    is_labelled = tiles["label"].isin([POSITIVE, NEGATIVE]).to_numpy()
+    labels = tiles.loc[is_labelled].groupby("slide_id")["label"]
+    classes = labels.max()
+    mixed = classes.index[labels.min() != classes]
+    if len(mixed):
+        raise ValueError(
+            f"slides with both positive and negative tiles: {sorted(names[mixed])}"
+        )
+    units = pd.DataFrame(
+        {
+            "slide_id": classes.index,
+            "name": names[classes.index].to_numpy(),
+            "fold": folds[classes.index].to_numpy(),
+            "label": classes.to_numpy(),
+        }
+    ).sort_values(["name", "slide_id"])
+    shuffled: dict[str, int] = {}
+    for fold, unit in units.groupby("fold", sort=True):
+        rng = np.random.default_rng([shuffle_seed, int(fold)])
+        drawn = unit["label"].to_numpy()[rng.permutation(len(unit))]
+        shuffled.update(zip(unit["slide_id"], drawn.tolist(), strict=True))
+    label = tiles["label"].to_numpy().copy()
+    label[is_labelled] = tiles["slide_id"][is_labelled].map(shuffled).to_numpy()
+    return tiles.assign(label=label)
+
+
 def fit_scaler(
     slides: Iterable[SlideEmbeddings], batch_size: int, min_std: float
 ) -> StandardScaler:
@@ -159,12 +211,47 @@ def _load_tables(
     return slides, tiles
 
 
+def _with_shuffled_labels(
+    tiles: Dataset, slides: Dataset, shuffle_seed: int
+) -> Dataset:
+    """``tiles`` with only its ``label`` column replaced by ``shuffle_slide_labels``.
+
+    The embeddings are not copied and nothing is written to the HF cache: the
+    new column is an in-memory table joined side by side, in the original
+    column order, with the original row order and label type.
+    """
+    shuffled = shuffle_slide_labels(
+        tiles.select_columns(["slide_id", "label"]).to_pandas(),
+        slides.select_columns(["id", "path", "fold"]).to_pandas(),
+        shuffle_seed,
+    )
+    label = Dataset.from_dict(
+        {"label": shuffled["label"].to_numpy()},
+        features=Features({"label": tiles.features["label"]}),
+    )
+    return concatenate_datasets(
+        [tiles.remove_columns("label"), label], axis=1
+    ).select_columns(tiles.column_names)
+
+
 def _load_split(
-    split: str, uri: str, labels: LabelConfig, cache_dir: str, val_fold: int | None
+    split: str,
+    uri: str,
+    labels: LabelConfig,
+    cache_dir: str,
+    val_fold: int | None,
+    shuffle_seed: int | None = None,
 ) -> tuple[Dataset, Dataset]:
-    """The slide table and the tile table with ``label`` and ``reason``."""
+    """The slide table and the tile table with ``label`` and ``reason``.
+
+    With ``shuffle_seed`` the labels of the whole split, every fold, are
+    shuffled (``shuffle_slide_labels``) before any fold or tile is selected.
+    """
     slides, tiles = _load_tables(split, uri, cache_dir, val_fold)
-    return slides, label_tile_table(split, tiles, slides, labels)
+    tiles = label_tile_table(split, tiles, slides, labels)
+    if shuffle_seed is not None:
+        tiles = _with_shuffled_labels(tiles, slides, shuffle_seed)
+    return slides, tiles
 
 
 class TileEmbeddings(MetaTiledSlides[Sample]):
@@ -177,10 +264,17 @@ class TileEmbeddings(MetaTiledSlides[Sample]):
     ``cap_negatives``); validation is never capped. HF writes its Arrow copy
     of the tables to ``cache_dir``.
 
+    ``shuffle_seed`` (protocol §9) shuffles the labels of the train split
+    between slides within each fold (``shuffle_slide_labels``), for the
+    training and the validation side alike, before the negative cap; None is
+    a real run. Pass the same seed to both sides.
+
     Raises:
         PermissionError: If ``split`` is test_final, before anything is
             downloaded.
-        ValueError: If validation is capped or no slide is in ``val_fold``.
+        ValueError: If validation is capped, no slide is in ``val_fold``, or
+            ``shuffle_seed`` is negative or given for a split other than
+            train (before anything is downloaded).
     """
 
     def __init__(
@@ -193,16 +287,25 @@ class TileEmbeddings(MetaTiledSlides[Sample]):
         neg_cap: int | None,
         cap_seed: int,
         cache_dir: str,
+        shuffle_seed: int | None = None,
     ) -> None:
         check_splits([split])
         if validation and neg_cap is not None:
             raise ValueError("validation tiles are never capped")
+        if shuffle_seed is not None and split != "train":
+            raise ValueError(
+                f"labels are shuffled on the train split only, not {split}"
+            )
+        if shuffle_seed is not None and shuffle_seed < 0:
+            raise ValueError(f"shuffle_seed must be >= 0, got {shuffle_seed}")
         self.val_fold = val_fold
         self.validation = validation
         self.neg_cap = neg_cap
         self.cap_seed = cap_seed
         super().__init__(
-            slides_and_tiles=_load_split(split, uri, labels, cache_dir, val_fold)
+            slides_and_tiles=_load_split(
+                split, uri, labels, cache_dir, val_fold, shuffle_seed
+            )
         )
 
     def generate_datasets(self) -> Iterable[SlideEmbeddings]:

@@ -8,14 +8,25 @@ from rationai.mlkit.lightning.loggers import MLFlowLogger
 
 from ml._mlflow_compat import apply_mlflow_compat_patch
 from ml.environment import environment
+from preprocessing.mlflow_status import fail_run_on_error
 
 
+# replace=True: the tests import this module and also run it as python -m ml
 OmegaConf.register_new_resolver(
-    "random_seed", lambda: randint(0, 2**31), use_cache=True
+    "random_seed", lambda: randint(0, 2**31), use_cache=True, replace=True
 )
 
 
+def shuffled_labels(seed: int | None) -> str:
+    """What a run name and description add for a shuffled-label run (§9)."""
+    return "" if seed is None else f", shuffled labels seed {seed}"
+
+
+OmegaConf.register_new_resolver("shuffled_labels", shuffled_labels, replace=True)
+
+
 @hydra.main(config_path="../configs", config_name="ml", version_base=None)
+@fail_run_on_error  # a run that raises ends FAILED, not FINISHED by MLflow's exit hook
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
     # checkpoint: ??? in ml/predict.yaml cannot override ml.yaml's null, so a

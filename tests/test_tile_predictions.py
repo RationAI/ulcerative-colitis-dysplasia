@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -196,3 +197,115 @@ def test_python_m_ml_predicts_with_the_trained_checkpoint(tmp_path: Path) -> Non
     assert {name: len(t) for name, t in files.items()} == {"103": 9, "104": 5}
     for table in files.values():
         assert table["prediction"].between(0, 1).all()
+
+    # the untrained heads (protocol §9) over the scaler of the same checkpoint
+    run(
+        "+experiment=ml/predict/untrained",
+        f"checkpoint={checkpoint}",
+        "metadata.experiment_name=untrained",
+    )
+    untrained = client.get_experiment_by_name("untrained")
+    assert untrained is not None
+    (heads,) = client.search_runs([untrained.experiment_id])
+    assert heads.info.status == "FINISHED"
+    assert heads.info.run_name == "HunCRC linear untrained heads fold 1"
+    assert heads.data.params["n_heads"] == "50"
+    logged = [a.path for a in client.list_artifacts(heads.info.run_id)]
+    assert "untrained" in logged and "predictions" not in logged
+    local = Path(
+        client.download_artifacts(
+            heads.info.run_id, "untrained", str(tmp_path / "heads")
+        )
+    )
+    head_files = {p.stem: pd.read_parquet(p) for p in local.iterdir()}
+    assert set(head_files) == set(files)
+    columns = ["x", "y", *(f"head_{k}" for k in range(50))]
+    for slide, table in head_files.items():
+        assert list(table.columns) == columns
+        real = files[slide]
+        # the same tiles as the real model's predictions, joined on (x, y)
+        assert len(table) == len(real)
+        assert set(zip(table["x"], table["y"], strict=True)) == set(
+            zip(real["x"], real["y"], strict=True)
+        )
+
+
+@pytest.mark.parametrize("n_heads", [50, 1])  # one head: still head_0
+def test_untrained_heads_are_written_one_column_per_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_heads: int
+) -> None:
+    from copy import deepcopy
+
+    from ml.model import TileClassifier
+    from tests.test_model import _heads, _real_checkpoint
+
+    ckpt, data = _real_checkpoint(tmp_path)
+    tracking = f"sqlite:///{tmp_path / 'mlflow.db'}"  # local, never the server
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking)
+    logger = MLFlowLogger(
+        experiment_name="test",
+        tracking_uri=tracking,
+        artifact_location=str(tmp_path / "artifacts"),
+    )
+    trainer = Trainer(
+        accelerator="cpu",
+        logger=logger,
+        callbacks=[TilePredictions(artifact_path="untrained")],
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+    heads = _heads(n_heads)
+    trainer.predict(heads, datamodule=data, ckpt_path=ckpt)  # one pass
+
+    client = MlflowClient(tracking)
+    local = Path(
+        client.download_artifacts(
+            logger.run_id or "", "untrained", str(tmp_path / "out")
+        )
+    )
+    files = {p.stem: pd.read_parquet(p) for p in local.iterdir()}
+    assert set(files) == {d.slide for d in data.predict.datasets} == {"103", "104"}
+    columns = ["x", "y", *(f"head_{k}" for k in range(n_heads))]
+    # head k on its own: a TileClassifier with that head and the same scaler
+    singles = []
+    for head in heads.heads:
+        single = TileClassifier(
+            deepcopy(head),
+            DIM,
+            lr=0.1,
+            weight_decay=0.0,
+            class_weighting=False,
+            min_std=1e-8,
+        )
+        single.mean.copy_(heads.mean)
+        single.scale.copy_(heads.scale)
+        singles.append(single.eval())
+    for dataset, loader in zip(
+        data.predict.datasets, data.predict_dataloader(), strict=True
+    ):
+        table = files[dataset.slide]
+        assert list(table.columns) == columns
+        assert (table.dtypes.iloc[2:] == "float32").all()
+        batches = list(loader)
+        x = torch.cat([b[1]["x"] for b in batches]).tolist()
+        y = torch.cat([b[1]["y"] for b in batches]).tolist()
+        with torch.no_grad():
+            # each head's logits on its own, then the sigmoid of each batch's
+            # (batch, n_heads) block, as the model takes it: torch's sigmoid of a
+            # block of another shape can differ in the last bit (1 ulp)
+            alone = torch.cat(
+                [
+                    torch.cat([single(b[0]) for single in singles], dim=1).sigmoid()
+                    for b in batches
+                ]
+            )
+        expected = pd.DataFrame(
+            {"x": x, "y": y}
+            | {f"head_{k}": alone[:, k].numpy() for k in range(n_heads)}
+        )
+        joined = table.merge(expected, on=["x", "y"], suffixes=("", "_alone"))
+        assert len(joined) == len(table) == len(expected)
+        for k in range(n_heads):
+            np.testing.assert_array_equal(
+                joined[f"head_{k}"], joined[f"head_{k}_alone"]
+            )

@@ -29,6 +29,10 @@ class TilePredictions(MultiloaderLifecycle):  # type: ignore[misc]  # ratiopath 
     without tiles gets no loader batch and so no file, with a warning: the
     evaluation reads a missing file as a slide with no tiles. Consumers join
     the files on ``(slide, x, y)``, never by row position.
+
+    A model with a 2-D output (``UntrainedHeads``) gets one column per head in
+    place of ``prediction``: x, y, ``head_0``, ``head_1``, ... Such files are
+    not prediction files: ``read_predictions`` refuses them.
     """
 
     def __init__(self, artifact_path: str = "predictions") -> None:
@@ -75,9 +79,11 @@ class TilePredictions(MultiloaderLifecycle):  # type: ignore[misc]  # ratiopath 
         self, trainer: Trainer, pl_module: LightningModule, dataloader_idx: int
     ) -> None:
         assert self._dir is not None
-        table = pd.DataFrame(
-            {k: torch.cat(v).numpy() for k, v in self._columns.items()}
-        )
+        columns = {k: torch.cat(v).numpy() for k, v in self._columns.items()}
+        if columns["prediction"].ndim == 2:
+            heads = columns.pop("prediction")
+            columns |= {f"head_{k}": heads[:, k] for k in range(heads.shape[1])}
+        table = pd.DataFrame(columns)
         table.to_parquet(Path(self._dir.name, f"{self._slide}.parquet"), index=False)
 
     def on_predict_epoch_end(

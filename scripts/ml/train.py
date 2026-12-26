@@ -2,7 +2,8 @@ from kube_jobs import storage, submit_job
 
 
 # One validation fold of one head; ml/__main__.py logs the torch/CUDA/driver
-# environment as run parameters before training.
+# environment as run parameters before training. Add
+# data.train.shuffle_seed=<n> for a shuffled-label run (protocol §9).
 submit_job(
     job_name="ulcerative-colitis-dysplasia-ml-train-...",
     username="adryana-kachalavova",

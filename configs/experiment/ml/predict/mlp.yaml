@@ -6,7 +6,7 @@ defaults:
   - _self_
 
 metadata:
-  run_name: "HunCRC ${metadata.hyperparams.head} predict fold ${data.train.val_fold}"
+  run_name: "HunCRC ${metadata.hyperparams.head} predict fold ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}"
   description: >-
     Tile predictions of the HunCRC ${metadata.hyperparams.head} classifier of
-    validation fold ${data.train.val_fold}.
+    validation fold ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}.
