@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from postprocessing.aggregations import slide_scores
-from postprocessing.breakdowns import group_rates
+from postprocessing.breakdowns import group_rates, slide_rates
 from postprocessing.metrics import (
     AVERAGEABLE_PREFIXES,
     binary_metrics,
@@ -31,6 +31,7 @@ AVERAGEABLE = {
     # prevalence-free
     "auroc": True,
     "sensitivity_at_spec_<s>": True,
+    "sensitivity_at_threshold": True,
     "specificity_at_threshold": True,
     "auroc_slide_median": True,
     "fraction_above_threshold": True,
@@ -71,7 +72,7 @@ STAGE_COLUMNS = {
     *("tissue", "grade", "aggregation", "slide_class", "rule"),
     *("topic", "note", "uri", "file", "sha256", "threshold", "applied", "dtype"),
     *("estimate", "low", "high", "n_valid", "n_resamples"),
-    *("n_positive", "n_safe", "n_other"),
+    *("n_positive", "n_safe", "n_other", "n_unlabelled"),
     "n_tiles_in_several_grades",
 }
 #: MLflow names that show a metric under another name
@@ -116,6 +117,7 @@ def _produced() -> set[str]:
         dict.fromkeys(aurocs),
         dict.fromkeys(scores),
         dict.fromkeys(group_rates(joined, joined[["normal"]])),
+        dict.fromkeys(slide_rates(joined, joined[["normal"]])),
     ]
     return {canonical(key) for metrics in keys for key in metrics}
 

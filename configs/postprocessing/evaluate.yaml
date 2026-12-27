@@ -32,6 +32,12 @@ strict_normal:
     columns: [dist_to_lesion_um]
     min: 500
 min_tiles_per_class: 50 # per-slide AUROC enters the median at >= this of each class
+# Shortcut test (§5), carcinoma against normal of the same slides: the tiles
+# one of these columns covers fully, over the area the tiling measured it on
+# (§3 names the three classes). B-E took the union of the classes, so a tile
+# on the border of two is out here. Not a §11 tissue.
+shortcut_carcinoma:
+  columns: [adenocarcinoma, suspicious_for_invasion, tumor_necrosis]
 # Breakdowns (§11): the tiles one of a tissue's columns covers fully, over the
 # area the tiling measured it on (this stage does not know which), or the tiles
 # the labels excluded by class. That aggregate takes any coverage > 0 and
@@ -61,6 +67,7 @@ metadata:
     normal: ${normal}
     strict_normal: ${strict_normal}
     min_tiles_per_class: ${min_tiles_per_class}
+    shortcut_carcinoma: ${shortcut_carcinoma}
     tissues: ${tissues}
     n_resamples: ${n_resamples}
     bootstrap_seed: ${bootstrap_seed}
