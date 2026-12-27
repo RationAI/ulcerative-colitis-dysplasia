@@ -1,4 +1,4 @@
-"""Provenance of the shuffled-label check's runs -- fake runs, local MLflow only."""
+"""Provenance of the shuffled-label check's runs -- fake runs, the repo's configs, local MLflow only."""
 
 import copy
 import dataclasses
@@ -9,7 +9,9 @@ from typing import Any
 import mlflow
 import pandas as pd
 import pytest
+from hydra import compose, initialize_config_dir
 from mlflow import MlflowClient
+from omegaconf import OmegaConf
 
 from postprocessing import provenance
 from postprocessing.provenance import (
@@ -33,6 +35,7 @@ from postprocessing.provenance import (
 )
 
 
+REPO = Path(__file__).resolve().parents[1]
 LABELS = {"positive": {"classes": ["lowgrade_dysplasia"], "min_coverage": 0.0}}
 #: test_final is listed in the dataset config; it is compared, never opened
 DATASET = {
@@ -377,6 +380,7 @@ def test_a_prediction_off_the_validation_fold_of_train_is_refused(
         ("data.val.neg_cap", 5000),
         ("trainer.max_epochs", 20),
         ("trainer.callbacks.checkpoint.monitor", "validation/AUROC"),
+        ("trainer.limit_train_batches", 0.1),  # a key the real training lacks
     ],
 )
 def test_a_shuffled_training_set_up_unlike_the_real_one_of_its_fold_is_refused(
@@ -498,6 +502,62 @@ def test_a_checkpoint_under_a_known_artifact_uri_form_is_accepted(uri: str) -> N
             f"{uri}/checkpoints/epoch=3-step=40/checkpoint.ckpt",
         )
     check_records(records.values(), STAGE)
+
+
+# --- the repo's own configs -------------------------------------------------------
+
+
+def _composed(experiment: str, fold: int, *overrides: str) -> dict[str, Any]:
+    """The configs/config-resolved.yaml that @autolog writes for this run."""
+    import ml.__main__  # noqa: F401  # registers the run-name resolvers
+
+    with initialize_config_dir(config_dir=str(REPO / "configs"), version_base=None):
+        config = compose(
+            "ml",
+            overrides=[
+                f"+experiment=ml/{experiment}",
+                f"data.train.val_fold={fold}",
+                "data.train.cache_dir=/cache",
+                "data.num_workers=4",
+                *overrides,
+            ],
+        )
+    resolved = OmegaConf.to_container(config, resolve=True)
+    assert isinstance(resolved, dict)
+    return {str(k): v for k, v in resolved.items()}
+
+
+def test_the_configs_of_the_experiments_pass_every_check_of_a_fold() -> None:
+    """A change to configs/ must not make the checks refuse a correct run."""
+    fold, seed = 2, 6
+    real, shuffled = (REAL_TRAIN, None, fold), (SHUFFLED_TRAIN, seed, fold)
+    shuffle = f"data.train.shuffle_seed={seed}"
+
+    def on(training: Key) -> str:
+        return f"checkpoint='{_checkpoint(_run_id(*training))}'"
+
+    configs = {
+        real: _composed("train/linear", fold),
+        (REAL_PREDICT, None, fold): _composed("predict/linear", fold, on(real)),
+        (HEADS, None, fold): _composed("predict/untrained", fold, on(real)),
+        shuffled: _composed("train/linear", fold, shuffle),
+        (SHUFFLED_PREDICT, seed, fold): _composed(
+            "predict/linear", fold, shuffle, on(shuffled)
+        ),
+    }
+    records = {
+        key: dataclasses.replace(_record(*key), config=config)
+        for key, config in configs.items()
+    }
+    own = configs[real]
+    # a node renamed away would compare <missing> with <missing> and pass
+    for path in (*provenance.TRAINING, *provenance.HEADS_MODEL, *provenance.SAME):
+        assert provenance._get(own, path) is not provenance.MISSING, path
+    stage = Stage(
+        "stage", "c0ffee", own["labels"], own["dataset"], own["data"]["embedding_model"]
+    )
+    problems = [p for r in records.values() for p in provenance._check_run(r, stage)]
+    assert problems + provenance._check_pairs(records) == []
 
 
 # --- commits (D-e) ------------------------------------------------------------------

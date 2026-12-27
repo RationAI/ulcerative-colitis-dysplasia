@@ -76,8 +76,7 @@ TRAINING = (
     "data.batch_size",
     "data.train",
     "data.val",
-    "trainer.max_epochs",
-    "trainer.callbacks.checkpoint",
+    "trainer",
 )
 NOT_COMPARED = frozenset({"shuffle_seed", "cache_dir"})
 #: compared between the untrained heads and the real training of their fold
