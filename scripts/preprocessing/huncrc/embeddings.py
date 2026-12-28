@@ -21,10 +21,13 @@ for mpp, model in (
     ("mpp049", "prov-gigapath"),
 ):
     submit_job(
-        job_name=f"ulcerative-colitis-dysplasia-embeddings-huncrc-{model}-{mpp}",
-        username=...,
+        #: "emb", not "embeddings": Kubernetes names are capped at 63 characters
+        #: and prov-gigapath would not fit.
+        job_name=f"ulcerative-colitis-dysplasia-emb-huncrc-{model}-{mpp}",
+        username="borisim",
+        image="cerit.io/rationai/base:3.0.0-cuda",
         public=False,
-        cpu=8,
+        cpu="8",
         memory="16Gi",
         shm="16Gi",
         script=[
