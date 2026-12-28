@@ -12,6 +12,9 @@ of the same set, never copied from elsewhere (the protocol's 0.794 is from
 the old labels, p = 0.659). Like AUPRC, it depends on the prevalence and is
 never averaged across folds. Tiles carry the threshold of their fold in a
 ``threshold`` column, so a set pooled across folds applies each fold's own.
+At the same threshold come the sensitivity and the specificity (§6); both
+are prevalence-free, so they may be averaged across folds, each fold at its
+own threshold.
 
 Per grade (``grade_metrics``; the user's judgement, not the protocol): a
 positive tile is in the positive set of every grade whose coverage passes
@@ -59,6 +62,7 @@ EXCLUDED_SLIDE = "excluded_slide"
 AVERAGEABLE_PREFIXES = (
     "auroc",
     "sensitivity_at_spec_",
+    "sensitivity_at_threshold",
     "specificity_at_threshold",
     "fraction_above_threshold",
 )
@@ -71,7 +75,7 @@ def binary_metrics(
     *,
     threshold: float | np.ndarray | None,
 ) -> dict[str, float | int | str]:
-    """AUROC, AUPRC with its prevalence, the sensitivity at each specificity, F1.
+    """AUROC, AUPRC, sensitivity at each specificity; at the threshold F1 and more.
 
     ``target`` is 1/0 and ``score`` the stored probabilities. The sensitivity
     at specificity ``s`` is the highest one over the thresholds ``t`` (tile
@@ -80,10 +84,11 @@ def binary_metrics(
     specificity has no default: the protocol leaves its value open. With one
     class missing every metric is NaN, as it cannot be computed.
 
-    F1 is at ``score >= threshold``, the threshold cast to the dtype of
-    ``score``; ``threshold`` is one value or one per sample. Next to it
-    always ``f1_all_dysplasia`` = ``2p / (1 + p)`` (module docstring). With
-    ``threshold=None`` neither is computed: the set has no F1 at all.
+    F1, ``sensitivity_at_threshold`` and ``specificity_at_threshold`` are at
+    ``score >= threshold``, the threshold cast to the dtype of ``score``;
+    ``threshold`` is one value or one per sample. Next to F1 always
+    ``f1_all_dysplasia`` = ``2p / (1 + p)`` (module docstring). With
+    ``threshold=None`` none of them is computed: the set has no F1 at all.
 
     Raises:
         ValueError: If ``target`` is not 1/0 only or no specificity is asked for.
@@ -112,7 +117,11 @@ def binary_metrics(
             [
                 "auroc",
                 "auprc",
-                *(["f1"] if threshold is not None else []),
+                *(
+                    ["f1", "sensitivity_at_threshold", "specificity_at_threshold"]
+                    if threshold is not None
+                    else []
+                ),
                 *(
                     f"{m}_at_spec_{k}"
                     for k in keys
@@ -128,6 +137,10 @@ def binary_metrics(
         hits = int((called & (target == 1)).sum())
         # 2tp / (2tp + fp + fn), and 2tp + fp + fn = called + n_pos
         metrics["f1"] = 2 * hits / (int(called.sum()) + n_pos)
+        metrics["sensitivity_at_threshold"] = hits / n_pos
+        metrics["specificity_at_threshold"] = (
+            int((~called & (target == 0)).sum()) / n_neg
+        )
     thresholds, true_pos, false_pos = roc_counts(target, score)
     true_neg = n_neg - false_pos
     for s, key in zip(specificities, keys, strict=True):
