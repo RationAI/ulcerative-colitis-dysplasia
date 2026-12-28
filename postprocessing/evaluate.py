@@ -106,7 +106,9 @@ NOTES = {
     " n is expected. No definition is the primary one: that decision is open.",
     "shortcut": "No verdict: the pass limit of the shortcut test is open for the"
     " pathologists (protocol §13). In MLflow, n_folds next to a fraction counts the"
-    " folds with a value: the mean leaves out a fold without tiles in the group.",
+    " folds with a value: the mean leaves out a fold without tiles in the group."
+    " n_valid counts the bootstrap replicates behind the CI, as in the bootstrap"
+    " table: a replicate without a value is left out.",
     "shortcut_carcinoma": "carcinoma_with_normal and normal_with_carcinoma take only"
     " the slides with both, of every class but excluded, so adenoma and CRC slides"
     " without LG/HG (unlabelled) count too. A carcinoma tile is one that one of the"
@@ -488,6 +490,7 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             headline[f"{key}/ci_low"] = ci.loc[key, "low"]
             headline[f"{key}/ci_high"] = ci.loc[key, "high"]
             headline[f"{key}/n_folds"] = fractions["fraction_above_threshold"].count()
+            headline[f"{key}/n_valid"] = ci.loc[key, "n_valid"]
     headline["slide/n_positive_on_safe_category"] = len(positive_on_safe)
     logger.log_metrics({k: float(v) for k, v in headline.items()})
 

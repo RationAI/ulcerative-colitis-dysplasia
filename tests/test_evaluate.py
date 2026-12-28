@@ -461,6 +461,7 @@ def test_python_m_postprocessing_evaluate_on_the_validation_folds(
         fractions = rows["fraction_above_threshold"]
         if group != "negative_in_safe":
             assert metrics[f"{key}/n_folds"] == fractions.count(), key
+            assert metrics[f"{key}/n_valid"] == ci.loc[key, "n_valid"], key
             assert {f"{key}/{s}" for s in ("mean", "ci_low", "ci_high")} <= set(metrics)
         if fractions.count() == 2:
             assert ci.loc[key, "estimate"] == pytest.approx(fractions.mean()), key
@@ -472,6 +473,7 @@ def test_python_m_postprocessing_evaluate_on_the_validation_folds(
     both = "shortcut/normal/carcinoma_with_normal/fraction_above_threshold"
     assert metrics[f"{both}/n_folds"] == 2
     assert metrics[f"{both}/mean"] == pytest.approx((2 / 3 + 1.0) / 2)
+    assert 0 < metrics[f"{both}/n_valid"] < 20  # some of the 20 replicates are NaN
     # the median is weighted by the draws: a fold whose positive slide was not
     # drawn has no median, exactly as its pooled AUROC has no tiles
     pooled_auroc, median = (
