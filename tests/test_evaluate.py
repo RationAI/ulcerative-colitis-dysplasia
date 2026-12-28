@@ -418,9 +418,15 @@ def test_the_stage_needs_one_threshold_per_run(tmp_path: Path) -> None:
     result = _run(
         tmp_path, "train", _predictions(tmp_path, False), "thresholds={0:0.6}"
     )
-    assert result.returncode != 0
+    assert result.returncode == 1
     assert "one threshold per prediction run" in result.stderr
     assert not (tmp_path / "hf").exists()
+    # FAILED, not FINISHED by MLflow's exit hook (fail_run_on_error)
+    client = MlflowClient(_tracking(tmp_path))
+    experiment = client.get_experiment_by_name("test")
+    assert experiment is not None
+    (run,) = client.search_runs([experiment.experiment_id])
+    assert run.info.status == "FAILED"
 
 
 def test_a_validation_run_given_for_test_preliminary_fails_the_join(

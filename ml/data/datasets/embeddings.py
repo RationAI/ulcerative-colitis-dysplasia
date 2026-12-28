@@ -113,20 +113,31 @@ def cap_negatives(
 def shuffle_slide_labels(
     tiles: pd.DataFrame, slides: pd.DataFrame, shuffle_seed: int
 ) -> pd.DataFrame:
-    """``tiles`` with the classes of its slides permuted within each fold.
+    """``tiles`` with the positive fractions of its slides permuted within each fold.
 
     The shuffled-label check of protocol §9 permutes labels at slide level.
-    ``tiles`` holds ``slide_id`` and ``label`` (1, 0 or -1) of every tile;
-    ``slides`` holds ``id``, ``path`` and ``fold``. A slide's class is the
-    label of its labelled tiles. Within each fold, the slides with at least
-    one labelled tile, in name order (``path`` stem, then ``id``), take a
-    permutation of their classes drawn from ``default_rng([shuffle_seed,
-    fold])``, and every labelled tile takes its slide's new class. Tiles
-    labelled -1 and every other column are kept; ``tiles`` is not changed.
+    ``tiles`` holds ``slide_id``, ``x``, ``y`` and ``label`` (1, 0 or -1) of
+    every tile; ``slides`` holds ``id``, ``path`` and ``fold``. Within each
+    fold, the slides with at least one labelled tile, in name order (``path``
+    stem, then ``id``), take a permutation of their positive fractions
+    ``f = n_pos / n`` drawn from ``default_rng([shuffle_seed, fold])``: slide
+    ``i`` takes the fraction of slide ``permutation[i]``. A slide of one class
+    has ``f`` 1 or 0, so without a slide of both classes every labelled tile
+    takes the class its slide drew, as a permutation of the classes would.
+
+    How a slide of both classes (mixed) is shuffled is our decision; the
+    protocol does not say. A slide with ``n`` labelled tiles gets
+    ``k = floor(f * n + 0.5)`` positives, in integers; when the fraction comes
+    from a mixed slide and ``n >= 2``, ``k`` is clipped to ``1..n - 1``, so
+    both classes stay. The positives are one side of the slide's labelled
+    tiles: the ``k`` with the largest ``x cos θ + y sin θ``, ties by ``(x,
+    y)``, so the row order never matters as long as ``(x, y)`` is unique in a
+    slide. ``θ`` comes from ``_directions``, one per slide; a slide that gets
+    ``k`` 0 or ``n`` does not depend on it. Tiles labelled -1 and every other
+    column are kept; ``tiles`` is not changed.
 
     Raises:
-        ValueError: If a slide has both positive and negative tiles, or a tile
-            belongs to no slide of ``slides``.
+        ValueError: If a tile belongs to no slide of ``slides``.
     """
     names = pd.Series(
         [Path(path).stem for path in slides["path"]], index=slides["id"].to_numpy()
@@ -136,29 +147,60 @@ def shuffle_slide_labels(
     if unknown:
         raise ValueError(f"tiles of slides not in the slide table: {unknown}")
     is_labelled = tiles["label"].isin([POSITIVE, NEGATIVE]).to_numpy()
-    labels = tiles.loc[is_labelled].groupby("slide_id")["label"]
-    classes = labels.max()
-    mixed = classes.index[labels.min() != classes]
-    if len(mixed):
-        raise ValueError(
-            f"slides with both positive and negative tiles: {sorted(names[mixed])}"
-        )
+    labelled = tiles.loc[is_labelled]
+    counts = (
+        (labelled["label"] == POSITIVE)
+        .groupby(labelled["slide_id"])
+        .agg(["size", "sum"])
+    )
     units = pd.DataFrame(
         {
-            "slide_id": classes.index,
-            "name": names[classes.index].to_numpy(),
-            "fold": folds[classes.index].to_numpy(),
-            "label": classes.to_numpy(),
+            "slide_id": counts.index,
+            "name": names[counts.index].to_numpy(),
+            "fold": folds[counts.index].to_numpy(),
+            "n": counts["size"].to_numpy(),
+            "n_pos": counts["sum"].to_numpy(),
         }
     ).sort_values(["name", "slide_id"])
-    shuffled: dict[str, int] = {}
+    drawn: dict[str, tuple[int, float]] = {}  # slide -> (k, θ)
     for fold, unit in units.groupby("fold", sort=True):
         rng = np.random.default_rng([shuffle_seed, int(fold)])
-        drawn = unit["label"].to_numpy()[rng.permutation(len(unit))]
-        shuffled.update(zip(unit["slide_id"], drawn.tolist(), strict=True))
+        donor = unit.iloc[rng.permutation(len(unit))]
+        n = unit["n"].to_numpy()
+        n_pos, n_donor = donor["n_pos"].to_numpy(), donor["n"].to_numpy()
+        k = (2 * n_pos * n + n_donor) // (2 * n_donor)  # floor(f * n + 0.5)
+        mixed = (n_pos > 0) & (n_pos < n_donor) & (n >= 2)
+        k[mixed] = np.clip(k[mixed], 1, n[mixed] - 1)
+        theta = _directions(shuffle_seed, int(fold), len(unit))
+        drawn.update(
+            zip(
+                unit["slide_id"],
+                zip(k.tolist(), theta.tolist(), strict=True),
+                strict=True,
+            )
+        )
     label = tiles["label"].to_numpy().copy()
-    label[is_labelled] = tiles["slide_id"][is_labelled].map(shuffled).to_numpy()
+    rows = np.flatnonzero(is_labelled)
+    x = labelled["x"].to_numpy(dtype=np.float64)
+    y = labelled["y"].to_numpy(dtype=np.float64)
+    for slide_id, at in labelled.groupby("slide_id").indices.items():
+        k, angle = drawn[slide_id]
+        side = x[at] * np.cos(angle) + y[at] * np.sin(angle)
+        order = np.lexsort((y[at], x[at], -side))  # largest side first, then (x, y)
+        new = np.full(len(at), NEGATIVE, dtype=label.dtype)
+        new[order[:k]] = POSITIVE
+        label[rows[at]] = new
     return tiles.assign(label=label)
+
+
+def _directions(shuffle_seed: int, fold: int, n: int) -> np.ndarray:
+    """``n`` angles uniform on ``[0, 2π)``, one per slide of ``fold`` in name order.
+
+    A generator of its own, never the permutation's: ``default_rng([s, f, 0])``
+    would give the same stream as ``[s, f]``, so the spawn key tells them apart.
+    """
+    seed = np.random.SeedSequence([shuffle_seed, fold], spawn_key=(1,))
+    return np.random.Generator(np.random.PCG64(seed)).uniform(0, 2 * np.pi, n)
 
 
 def fit_scaler(
@@ -221,7 +263,7 @@ def _with_shuffled_labels(
     column order, with the original row order and label type.
     """
     shuffled = shuffle_slide_labels(
-        tiles.select_columns(["slide_id", "label"]).to_pandas(),
+        tiles.select_columns(["slide_id", "x", "y", "label"]).to_pandas(),
         slides.select_columns(["id", "path", "fold"]).to_pandas(),
         shuffle_seed,
     )
@@ -265,9 +307,10 @@ class TileEmbeddings(MetaTiledSlides[Sample]):
     of the tables to ``cache_dir``.
 
     ``shuffle_seed`` (protocol §9) shuffles the labels of the train split
-    between slides within each fold (``shuffle_slide_labels``), for the
-    training and the validation side alike, before the negative cap; None is
-    a real run. Pass the same seed to both sides.
+    between slides within each fold, as the slides' positive fractions
+    (``shuffle_slide_labels``), for the training and the validation side
+    alike, before the negative cap; None is a real run. Pass the same seed to
+    both sides.
 
     Raises:
         PermissionError: If ``split`` is test_final, before anything is

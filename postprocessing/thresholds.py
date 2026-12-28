@@ -54,6 +54,7 @@ from ml.data.splits import check_splits
 from ml.environment import environment
 from postprocessing.predictions import fetch_predictions, join_predictions
 from postprocessing.roc import roc_counts
+from preprocessing.mlflow_status import fail_run_on_error
 
 
 #: the only split whose folds may choose a threshold (its validation folds)
@@ -146,6 +147,7 @@ def read_thresholds(path: Path) -> dict[int, np.generic]:
 
 @with_cli_args(["+postprocessing=thresholds"])
 @hydra.main(config_path="../configs", config_name="postprocessing", version_base=None)
+@fail_run_on_error  # a run that raises ends FAILED, not FINISHED by MLflow's exit hook
 @autolog
 def main(config: DictConfig, logger: MLFlowLogger) -> None:
     _check_validation_split(config.split)  # before anything is downloaded
