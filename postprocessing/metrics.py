@@ -315,3 +315,79 @@ def fold_summary(per_fold: pd.DataFrame) -> pd.DataFrame:
         }
     ).T
     return pd.concat([table, summary])
+
+
+def _beats(value: float, baseline: float) -> bool | None:
+    """Strictly above the baseline; None when either cannot be computed."""
+    return None if np.isnan(value) or np.isnan(baseline) else bool(value > baseline)
+
+
+def _majority(prevalence: float) -> str:
+    """The larger class of a set by its prevalence; "" for a set without tiles."""
+    if np.isnan(prevalence):
+        return ""
+    if prevalence == 0.5:
+        return "tie"
+    return "dysplasia" if prevalence > 0.5 else "normal"
+
+
+def constant_baselines(per_fold: pd.DataFrame, aurocs: pd.DataFrame) -> pd.DataFrame:
+    """The model against "predict all dysplasia" and the majority class (§9).
+
+    Both are constant scores, so no prediction of them is needed: AUROC 0.5 and
+    AUPRC = the prevalence for either. They differ only in F1, ``2p / (1 + p)``
+    for all dysplasia and 0 for all normal. The majority class is that of the
+    evaluated labelled tiles of the fold.
+
+    ``per_fold`` has the ``tile_metrics`` of one fold per row, so a baseline
+    comes from the prevalence of the very tiles the model is scored on.
+    ``aurocs`` holds ``estimate`` and ``low`` (the bootstrap's) of fold-mean
+    AUROCs; the row ``tile/auroc`` decides, any other is only reported.
+
+    The protocol says a model must beat both, not on what; the rule is ours:
+    the lower CI bound of the tile AUROC above 0.5 and the tile AUPRC above
+    the prevalence in every fold. F1 has no ``beats``: the threshold is not
+    chosen for it, and the trivial F1 is high at a high prevalence. ``beats``
+    is None where a value cannot be computed. The model beats the baselines
+    when ``beats`` is True in every row that ``decides``.
+    """
+    rows: list[dict[str, object]] = [
+        {
+            "metric": name,
+            "fold": "mean",
+            "value": row["estimate"],
+            "ci_low": row["low"],
+            "all_dysplasia": 0.5,
+            "majority": 0.5,
+            "majority_class": "",
+            "beats": _beats(row["low"], 0.5),
+            "decides": name == "tile/auroc",
+        }
+        for name, row in aurocs.iterrows()
+    ]
+    for fold, row in per_fold.iterrows():
+        p = row["prevalence"]
+        majority = _majority(p)
+        f1 = {"dysplasia": row["f1_all_dysplasia"], "normal": 0.0}
+        common = {"fold": fold, "ci_low": np.nan, "majority_class": majority}
+        rows += [
+            common
+            | {
+                "metric": "tile/auprc",
+                "value": row["auprc"],
+                "all_dysplasia": p,
+                "majority": p,
+                "beats": _beats(row["auprc"], p),
+                "decides": True,
+            },
+            common
+            | {
+                "metric": "tile/f1",
+                "value": row["f1"],
+                "all_dysplasia": row["f1_all_dysplasia"],
+                "majority": f1.get(majority, np.nan),
+                "beats": None,
+                "decides": False,
+            },
+        ]
+    return pd.DataFrame(rows).astype({"beats": object})
