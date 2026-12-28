@@ -10,8 +10,13 @@ negative.
 - §5 shortcut: normal tiles of positive slides against normal tiles of safe
   slides, and all label-0 tiles of safe slides (B-E's third row: the
   unannotated tiles of negative slides are negatives by the label rule but
-  are not in a normal set). There is no verdict: the pass limit is open for
-  the pathologists (protocol §13).
+  are not in a normal set). Then carcinoma tiles against normal tiles of
+  the same slides: only slides with both, of every class but excluded, so
+  an adenoma or CRC slide without LG/HG (unlabelled) counts too. A tile
+  both normal and carcinoma is carcinoma only, and a slide has both only
+  after that; a dysplasia tile is in neither. The same per slide, as §5
+  asks for per-slide medians too; not averaged, not bootstrapped. There is
+  no verdict: the pass limit is open for the pathologists (protocol §13).
 - §11 breakdowns: slide category x tissue, on the slides of the main result
   only (positive and safe); excluded and unlabelled slides have their own
   tables. The category ``all`` takes every slide of the main result and the
@@ -61,20 +66,49 @@ def group_rates(joined: pd.DataFrame, groups: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame.from_dict(rows, orient="index", columns=columns)
 
 
-def shortcut_groups(
-    joined: pd.DataFrame, normal: str, classes: pd.Series
-) -> pd.DataFrame:
-    """The three §5 groups for the normal set in the boolean column ``normal``.
+def slide_rates(joined: pd.DataFrame, groups: pd.DataFrame) -> pd.DataFrame:
+    """``group_rates`` of every slide: n_tiles, median score, fraction called.
 
-    ``classes`` is the output of ``slide_classes``.
+    One row per (group, slide) with a tile in the group: a slide without
+    one has no row, so ``n_slides`` (always 1) is left out. The groups keep
+    their order, the slides are sorted.
     """
-    slide_class = joined["slide"].map(classes)
+    per_slide = {
+        slide: group_rates(joined.iloc[at], groups.iloc[at])
+        for slide, at in joined.groupby("slide").indices.items()
+    }
+    columns = ["n_tiles", "median_score", "fraction_above_threshold"]
+    if not per_slide:  # a fold without tiles
+        index = pd.MultiIndex.from_arrays([[], []], names=["group", "slide"])
+        dtypes = dict(zip(columns, (int, float, float), strict=True))
+        return pd.DataFrame(columns=columns, index=index).astype(dtypes)
+    table = pd.concat(per_slide, names=["slide", "group"]).swaplevel()
+    table = table.loc[table["n_tiles"] > 0, columns]
+    order = table.index.get_level_values("group").map(list(groups).index)
+    return table.iloc[np.argsort(order, kind="stable")]
+
+
+def shortcut_groups(
+    joined: pd.DataFrame, normal: str, carcinoma: str, classes: pd.Series
+) -> pd.DataFrame:
+    """The five §5 groups (module docstring) for the normal set in column ``normal``.
+
+    ``carcinoma`` names the boolean column of the carcinoma tiles, ``classes``
+    is the output of ``slide_classes``.
+    """
+    slide, slide_class = joined["slide"], joined["slide"].map(classes)
     positive, safe = slide_class == "positive", slide_class == "safe"
+    kept = (slide_class != "excluded") & (joined["label"] != POSITIVE)
+    cancer = joined[carcinoma] & kept
+    clean = joined[normal] & ~joined[carcinoma] & kept
+    both = slide.isin(slide[cancer].unique()) & slide.isin(slide[clean].unique())
     return pd.DataFrame(
         {
             "normal_in_positive": joined[normal] & positive,
             "normal_in_safe": joined[normal] & safe,
             "negative_in_safe": (joined["label"] == NEGATIVE) & safe,
+            "carcinoma_with_normal": cancer & both,
+            "normal_with_carcinoma": clean & both,
         }
     )
 
