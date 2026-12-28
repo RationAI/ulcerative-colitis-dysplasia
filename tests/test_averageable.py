@@ -74,6 +74,8 @@ STAGE_COLUMNS = {
     *("estimate", "low", "high", "n_valid", "n_resamples"),
     *("n_positive", "n_safe", "n_other", "n_unlabelled"),
     "n_tiles_in_several_grades",
+    *("metric", "value", "ci_low", "all_dysplasia", "majority", "majority_class"),
+    *("beats", "decides"),
 }
 #: MLflow names that show a metric under another name
 ALIASES = {"auroc_vs_safe_negatives": "auroc"}

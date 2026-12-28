@@ -17,6 +17,7 @@ from ml.data.datasets.labels import REASONS
 from postprocessing.aggregations import SCORES
 from postprocessing.metrics import (
     EXCLUDED_SLIDE,
+    beats_baselines,
     binary_metrics,
     constant_baselines,
     fold_summary,
@@ -548,3 +549,27 @@ def test_a_value_that_cannot_be_computed_beats_nothing_and_is_no_error() -> None
     assert table.loc[("tile/auroc", "mean"), "beats"] is None
     assert table.loc["tile/auprc", "beats"].tolist() == [None, None]
     assert table.loc["tile/auprc", "majority_class"].tolist() == ["dysplasia", ""]
+
+
+@pytest.mark.parametrize(
+    ("low", "auprcs", "f1", "within_low", "expected"),
+    [
+        (0.6, (0.9, 0.9), 0.9, 0.6, (1, 1, 2, 2)),
+        (0.5, (0.9, 0.9), 0.9, 0.6, (0, 0, 2, 2)),  # the AUROC alone fails
+        (0.6, (0.9, 0.5), 0.9, 0.6, (0, 1, 1, 2)),  # one fold's AUPRC alone fails
+        (0.6, (0.9, 0.9), 0.1, 0.4, (1, 1, 2, 2)),  # F1 and within-slide: no say
+        (np.nan, (0.9, 0.9), 0.9, 0.6, (0, 0, 2, 2)),
+        (0.6, (0.9, np.nan), 0.9, 0.6, (0, 1, 1, 1)),
+    ],
+)
+def test_the_model_passes_only_if_every_deciding_row_beats_its_baseline(
+    low: float,
+    auprcs: tuple[float, float],
+    f1: float,
+    within_low: float,
+    expected: tuple[int, int, int, int],
+) -> None:
+    folds = [_tile_row(6, 4, auprc, f1) for auprc in auprcs]
+    table = _baselines(folds, low=low, within_low=within_low).reset_index()
+    keys = ("passed", "tile_auroc_beats", "n_folds_auprc_above_prevalence", "n_folds")
+    assert beats_baselines(table) == dict(zip(keys, expected, strict=True))

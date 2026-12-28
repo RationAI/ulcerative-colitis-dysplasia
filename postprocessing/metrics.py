@@ -348,8 +348,7 @@ def constant_baselines(per_fold: pd.DataFrame, aurocs: pd.DataFrame) -> pd.DataF
     the lower CI bound of the tile AUROC above 0.5 and the tile AUPRC above
     the prevalence in every fold. F1 has no ``beats``: the threshold is not
     chosen for it, and the trivial F1 is high at a high prevalence. ``beats``
-    is None where a value cannot be computed. The model beats the baselines
-    when ``beats`` is True in every row that ``decides``.
+    is None where a value cannot be computed (``beats_baselines``).
     """
     rows: list[dict[str, object]] = [
         {
@@ -391,3 +390,20 @@ def constant_baselines(per_fold: pd.DataFrame, aurocs: pd.DataFrame) -> pd.DataF
             },
         ]
     return pd.DataFrame(rows).astype({"beats": object})
+
+
+def beats_baselines(baselines: pd.DataFrame) -> dict[str, int]:
+    """Whether the model beats the constant baselines, from their table.
+
+    ``passed`` is 1 when ``beats`` is True in every row that ``decides``, so a
+    value that cannot be computed does not pass. ``n_folds`` counts the folds
+    whose AUPRC could be compared.
+    """
+    beats = baselines[baselines["decides"]].set_index("metric")["beats"]
+    auprc = beats.loc[["tile/auprc"]]
+    return {
+        "passed": int(beats.eq(True).all()),
+        "tile_auroc_beats": int(beats["tile/auroc"] is True),
+        "n_folds_auprc_above_prevalence": int(auprc.eq(True).sum()),
+        "n_folds": int(auprc.notna().sum()),
+    }
