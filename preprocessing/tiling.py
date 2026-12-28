@@ -1,14 +1,18 @@
 import re
 import tempfile
-from collections.abc import Generator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
 import hydra
 import mlflow.artifacts
+import numpy as np
 import pandas as pd
+import pyvips
 import ray
+import shapely
 from mlflow.artifacts import download_artifacts
+from numpy.typing import NDArray
 from omegaconf import DictConfig
 from rationai.mlkit import autolog, with_cli_args
 from rationai.mlkit.lightning.loggers import MLFlowLogger
@@ -17,7 +21,7 @@ from ratiopath.ray import read_slides
 from ratiopath.tiling import grid_tiles, tile_annotations, tile_overlay_overlap
 from ratiopath.tiling.utils import row_hash
 from ray.data.expressions import col
-from shapely import Polygon
+from shapely import Polygon, STRtree
 from shapely.geometry import box
 from shapely.geometry.base import BaseGeometry
 
@@ -82,17 +86,81 @@ def create_full_roi(tile_extent: int) -> Polygon:
     return box(0, 0, tile_extent, tile_extent)
 
 
-def generate_generators(
+def tissue_candidates(
+    mask_path: str,
+    coords: NDArray[np.int64],
+    tile_extent: int,
+    slide_extent: tuple[int, int],
+) -> NDArray[np.bool_]:
+    """Tiles with any tissue-mask pixel within one tile of their box.
+
+    Every other tile has no tissue in its central half, so the tissue filter would
+    drop it anyway; it is not worth a row. A scanned slide is mostly background (a
+    HunCRC grid has over a million positions and a few tens of thousands with
+    tissue), so this decides how many rows the rest of the pipeline handles. The
+    one-tile margin is deliberately generous: this only has to never lose a tile
+    that the exact tissue filter would keep.
+    """
+    mask = pyvips.Image.new_from_file(mask_path)[0]
+    scale_x = mask.width / slide_extent[0]
+    scale_y = mask.height / slide_extent[1]
+
+    #: Coarse grid: a cell is about half a tile of mask pixels and is True if any
+    #: of them is tissue. Padded first so the reduction never drops an edge.
+    block = max(1, int(tile_extent * min(scale_x, scale_y) / 2))
+    padded = (mask > 0).embed(
+        0, 0, -(-mask.width // block) * block, -(-mask.height // block) * block
+    )
+    coarse = padded.cast("float").shrink(block, block).numpy() > 0
+    rows, cols = coarse.shape
+    integral = np.zeros((rows + 1, cols + 1), dtype=np.int64)
+    integral[1:, 1:] = coarse.cumsum(axis=0).cumsum(axis=1)
+
+    def cells(start: NDArray[np.float64], scale: float, count: int) -> Any:
+        margin = tile_extent * scale
+        first = np.floor((start * scale - margin) / block)
+        last = np.floor(((start + tile_extent) * scale + margin) / block)
+        return (
+            np.clip(first, 0, count - 1).astype(np.int64),
+            np.clip(last, 0, count - 1).astype(np.int64) + 1,
+        )
+
+    col0, col1 = cells(coords[:, 0].astype(np.float64), scale_x, cols)
+    row0, row1 = cells(coords[:, 1].astype(np.float64), scale_y, rows)
+    tissue = (
+        integral[row1, col1]
+        - integral[row0, col1]
+        - integral[row1, col0]
+        + integral[row0, col0]
+    )
+    return tissue > 0
+
+
+#: Tiles are matched against the annotations in chunks, so a grid of millions of
+#: tiles never holds all its boxes at once.
+QUERY_CHUNK = 200_000
+
+
+def annotated_parts(
     annot_path: str,
     full_roi: BaseGeometry,
-    coords_list: list[tuple[int, int]],
+    coords: NDArray[np.int64],
     downsample: float,
     target_groups: list[str],
-) -> list[Generator[Any, None, None]]:
-    """Per class, the annotated part of every whole tile (in tile-level coordinates)."""
-    class_generators = []
+) -> dict[int, list[BaseGeometry]]:
+    """Per tile that touches an annotation: the annotated part of the whole tile, per class.
+
+    Keys index ``coords``; geometries are in tile-level coordinates. Most of a
+    slide's grid is far from any annotation (a HunCRC grid has over a million
+    tiles and a few thousand annotated ones), so the tile boxes are first matched
+    against the annotation index and only the matches get the exact intersection.
+    A tile that is not returned has no annotation.
+    """
+    #: full_roi is the tile box at the origin, so its upper bound is the extent.
+    extent = full_roi.bounds[2] * downsample
+    parts: dict[int, list[BaseGeometry]] = {}
     parser = EMPAIAParser(annot_path)
-    for label in target_groups:
+    for class_index, label in enumerate(target_groups):
         polygons = []
         for p in parser.get_polygons(name=rf"^{re.escape(label)}$"):
             if p.is_empty or p.area == 0:
@@ -102,13 +170,31 @@ def generate_generators(
             if not p.is_empty and p.area > 0:
                 polygons.append(p)
         if not polygons:
-            class_generators.append(Polygon() for _ in coords_list)
-        else:
-            class_generators.append(
-                tile_annotations(polygons, full_roi, coords_list, downsample)
-            )
+            continue
 
-    return class_generators
+        tree = STRtree(polygons)
+        matches = []
+        for start in range(0, len(coords), QUERY_CHUNK):
+            #: The same level-0 box that tile_annotations intersects with.
+            xy = coords[start : start + QUERY_CHUNK] * downsample
+            boxes = shapely.box(
+                xy[:, 0], xy[:, 1], xy[:, 0] + extent, xy[:, 1] + extent
+            )
+            matches.append(
+                np.unique(tree.query(boxes, predicate="intersects")[0]) + start
+            )
+        tile_indices = np.concatenate(matches)
+
+        class_parts = tile_annotations(
+            polygons, full_roi, coords[tile_indices], downsample
+        )
+        for tile_index, part in zip(tile_indices, class_parts, strict=True):
+            tile_parts = parts.setdefault(
+                int(tile_index), [Polygon() for _ in target_groups]
+            )
+            tile_parts[class_index] = part
+
+    return parts
 
 
 def class_coverages(
@@ -155,58 +241,71 @@ def tile(
     class_names: dict[str, str],
     full_tile_classes: set[str],
     full_tile_also: set[str],
-) -> list[dict[str, Any]]:
-    coords_gen = grid_tiles(
-        slide_extent=(row["extent_x"], row["extent_y"]),
-        tile_extent=(row["tile_extent_x"], row["tile_extent_y"]),
-        stride=(row["stride_x"], row["stride_y"]),
+) -> Iterator[dict[str, Any]]:
+    coords = np.asarray(
+        list(
+            grid_tiles(
+                slide_extent=(row["extent_x"], row["extent_y"]),
+                tile_extent=(row["tile_extent_x"], row["tile_extent_y"]),
+                stride=(row["stride_x"], row["stride_y"]),
+            )
+        )
     )
-
-    coords_list = list(coords_gen)
-    downsample = row["downsample"]
     tile_extent = int(row["tile_extent_x"])
     full_roi = create_full_roi(tile_extent)
+    coords = coords[
+        tissue_candidates(
+            row["tissue_mask_path"],
+            coords,
+            tile_extent,
+            (row["extent_x"], row["extent_y"]),
+        )
+    ]
+    if len(coords) == 0:
+        return
 
     if row["annot_path"] == "NEGATIVE":
-        class_generators: list[Any] = [
-            (Polygon() for _ in coords_list) for _ in target_groups
-        ]
+        parts: dict[int, list[BaseGeometry]] = {}
     else:
-        class_generators = generate_generators(
-            row["annot_path"], full_roi, coords_list, downsample, target_groups
+        parts = annotated_parts(
+            row["annot_path"], full_roi, coords, row["downsample"], target_groups
         )
 
-    return [
-        (
-            {
-                "tile_x": coord[0],
-                "tile_y": coord[1],
-                "path": row["path"],
-                "slide_id": row["id"],
-                "level": row["level"],
-                "tile_extent_x": row["tile_extent_x"],
-                "tile_extent_y": row["tile_extent_y"],
-                "mpp_x": row["mpp_x"],
-                "mpp_y": row["mpp_y"],
-                "clarity": row.get("clarity"),
-                "fold": row.get("fold"),
-                "tissue_mask_path": row["tissue_mask_path"],
-                "epithelium_mask_path": row["epithelium_mask_path"],
-                "blur_mask_path": row["blur_mask_path"],
-                "artifacts_mask_path": row["artifacts_mask_path"],
-                **class_coverages(
-                    coord,
-                    class_polys,
-                    target_groups,
-                    class_names,
-                    full_tile_classes,
-                    full_tile_also,
-                    tile_extent,
-                ),
-            }
+    def coverages(coord: Any, class_polys: list[BaseGeometry]) -> dict[str, float]:
+        return class_coverages(
+            coord,
+            class_polys,
+            target_groups,
+            class_names,
+            full_tile_classes,
+            full_tile_also,
+            tile_extent,
         )
-        for coord, *class_polys in zip(coords_list, *class_generators, strict=True)
-    ]
+
+    #: Every tile without annotation has the same, all-zero coverages.
+    no_coverage = coverages((0, 0), [Polygon() for _ in target_groups])
+
+    #: Yielded one by one: Ray builds the output blocks as it goes, so a slide's
+    #: whole grid is never held in memory as one list.
+    for index, coord in enumerate(coords):
+        yield {
+            "tile_x": coord[0],
+            "tile_y": coord[1],
+            "path": row["path"],
+            "slide_id": row["id"],
+            "level": row["level"],
+            "tile_extent_x": row["tile_extent_x"],
+            "tile_extent_y": row["tile_extent_y"],
+            "mpp_x": row["mpp_x"],
+            "mpp_y": row["mpp_y"],
+            "clarity": row.get("clarity"),
+            "fold": row.get("fold"),
+            "tissue_mask_path": row["tissue_mask_path"],
+            "epithelium_mask_path": row["epithelium_mask_path"],
+            "blur_mask_path": row["blur_mask_path"],
+            "artifacts_mask_path": row["artifacts_mask_path"],
+            **(coverages(coord, parts[index]) if index in parts else no_coverage),
+        }
 
 
 def extract_coverages(row: dict[str, Any], *cols: str) -> dict[str, Any]:
