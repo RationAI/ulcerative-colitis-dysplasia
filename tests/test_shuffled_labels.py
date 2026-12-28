@@ -526,19 +526,28 @@ def _per_cv(own: float, true: float, median: float) -> pd.DataFrame:
 
 
 @pytest.mark.parametrize(
-    ("real_tile", "real_slide", "heads", "failed"),
+    ("real_tile", "real_slide", "heads", "per_cv", "failed"),
     [
-        (0.9, 0.9, 0.5, None),
-        (0.9, 0.9, 0.8, "A"),
-        (0.5, 0.9, 0.5, "B_tile_auroc"),
-        (0.9, 0.5, 0.5, "B_slide_median_auroc"),
+        (0.9, 0.9, 0.5, (0.5, 0.5, 0.5), None),
+        (0.9, 0.9, 0.8, (0.5, 0.5, 0.5), "A"),
+        (0.5, 0.9, 0.5, (0.5, 0.5, 0.5), "B_tile_auroc"),
+        (0.9, 0.5, 0.5, (0.5, 0.5, 0.5), "B_slide_median_auroc"),
+        # one column of the shuffled CVs away from the others, so a test that
+        # reads another column than its own gives another verdict
+        (0.9, 0.9, 0.5, (0.7, 0.5, 0.5), None),
+        (0.9, 0.9, 0.5, (0.95, 0.5, 0.5), "B_tile_auroc"),
+        (0.9, 0.9, 0.5, (0.5, 0.5, 0.95), "B_slide_median_auroc"),
     ],
 )
 def test_the_verdict_is_a_and_b_tile_and_b_slide(
-    real_tile: float, real_slide: float, heads: float, failed: str | None
+    real_tile: float,
+    real_slide: float,
+    heads: float,
+    per_cv: tuple[float, float, float],
+    failed: str | None,
 ) -> None:
     head_values = pd.Series(heads + np.random.default_rng(1).normal(0, 0.01, N_HEADS))
-    table = verdict(real_tile, real_slide, _per_cv(0.5, 0.5, 0.5), head_values)
+    table = verdict(real_tile, real_slide, _per_cv(*per_cv), head_values)
     passed = table["passed"].astype(bool).to_dict()
     expected = dict.fromkeys(("A", "B_tile_auroc", "B_slide_median_auroc"), True)
     if failed:
