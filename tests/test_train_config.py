@@ -86,6 +86,53 @@ def test_the_model_config_builds_the_classifier(experiment: str) -> None:
     assert [(m.in_features, m.out_features) for m in linear] == expected
 
 
+EXPERIMENTS = (
+    "train/linear",
+    "train/mlp",
+    "predict/linear",
+    "predict/mlp",
+    "predict/untrained",
+)
+
+
+@pytest.mark.parametrize("experiment", EXPERIMENTS)
+@pytest.mark.parametrize(
+    ("choice", "embedding_model", "dim"),
+    [
+        ([], "prov-gigapath", 1536),
+        (["ml/embedding=prov-gigapath"], "prov-gigapath", 1536),
+        (["ml/embedding=virchow2"], "virchow2", 2560),
+    ],
+    ids=["default", "prov-gigapath", "virchow2"],
+)
+def test_one_option_sets_the_embedding_model_and_its_size(
+    experiment: str, choice: list[str], embedding_model: str, dim: int
+) -> None:
+    config = _experiment(experiment, *choice)
+    data = config.data
+    assert data.embedding_model == embedding_model
+    assert config.metadata.hyperparams.embedding_model == embedding_model
+    uris = config.dataset.mlflow_uris.embeddings[embedding_model]
+    assert data.train.uri == data.val.uri == data.predict.uri == uris.train
+    model = instantiate(config.model)
+    assert model.mean.shape == model.scale.shape == (dim,)
+    heads = model.heads if experiment == "predict/untrained" else [model.decode_head]
+    for head in heads:
+        first = next(m for m in head.modules() if isinstance(m, nn.Linear))
+        assert first.in_features == dim
+
+
+def test_the_embedding_option_changes_nothing_else() -> None:
+    def rest(choice: str) -> Any:
+        config = _experiment("train/mlp", choice)
+        config.data.embedding_model = "same"
+        config.dataset.mlflow_uris.embeddings = {"same": {"train": "uri"}}
+        config.model.in_features = 1
+        return OmegaConf.to_container(config, resolve=True)
+
+    assert rest("ml/embedding=virchow2") == rest("ml/embedding=prov-gigapath")
+
+
 @pytest.mark.parametrize("experiment", ["linear", "mlp"])
 def test_the_unweighted_variant_is_an_override(experiment: str) -> None:
     config = _compose(experiment, *RUN_INPUTS, "model.class_weighting=false")
