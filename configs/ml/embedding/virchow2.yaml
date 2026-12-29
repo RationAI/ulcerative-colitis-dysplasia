@@ -1,0 +1,8 @@
+# @package _global_
+# As prov-gigapath, for Virchow2: class token and mean patch token, 2 x 1280.
+
+data:
+  embedding_model: virchow2
+
+model:
+  in_features: 2560

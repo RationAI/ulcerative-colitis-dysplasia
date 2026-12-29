@@ -190,7 +190,7 @@ def test_python_m_ml_predicts_with_the_trained_checkpoint(tmp_path: Path) -> Non
     assert predict is not None
     (predicted,) = client.search_runs([predict.experiment_id])
     assert predicted.info.status == "FINISHED"
-    assert predicted.info.run_name == "HunCRC linear predict fold 1"
+    assert predicted.info.run_name == "HunCRC prov-gigapath linear predict fold 1"
     paths = _artifacts(client, predicted.info.run_id, tmp_path / "out")
     assert {p.name for p in paths.values()} == {"103.parquet", "104.parquet"}
     files = {slide: pd.read_parquet(p) for slide, p in paths.items()}
@@ -208,7 +208,7 @@ def test_python_m_ml_predicts_with_the_trained_checkpoint(tmp_path: Path) -> Non
     assert untrained is not None
     (heads,) = client.search_runs([untrained.experiment_id])
     assert heads.info.status == "FINISHED"
-    assert heads.info.run_name == "HunCRC linear untrained heads fold 1"
+    assert heads.info.run_name == "HunCRC prov-gigapath linear untrained heads fold 1"
     assert heads.data.params["n_heads"] == "50"
     logged = [a.path for a in client.list_artifacts(heads.info.run_id)]
     assert "untrained" in logged and "predictions" not in logged

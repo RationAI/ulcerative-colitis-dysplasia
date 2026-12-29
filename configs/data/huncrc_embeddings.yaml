@@ -1,7 +1,7 @@
 # One validation fold of the HunCRC train split (IBD-49). Train and val read the
 # same split artifact: val holds the slides of val_fold, train all other slides.
 # The dataset config (from #13) lists the artifacts of every embedding model;
-# the experiment picks one with embedding_model. test_final is listed there but
+# the experiment picks one with ml/embedding. test_final is listed there but
 # never read (ml/data/splits.py).
 defaults:
   - /dataset@_global_.dataset: huncrc/embedded/mpp049
@@ -10,7 +10,7 @@ defaults:
   - _self_
 
 _target_: ml.data.DataModule
-embedding_model: ??? # set in the experiment config, e.g. prov-gigapath
+embedding_model: ??? # set by ml/embedding, e.g. prov-gigapath
 batch_size: ???
 num_workers: ???
 predict_num_workers: 0 # one predict loader per slide, so no workers to keep alive
