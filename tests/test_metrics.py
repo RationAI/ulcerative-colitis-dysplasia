@@ -17,7 +17,9 @@ from ml.data.datasets.labels import REASONS
 from postprocessing.aggregations import SCORES
 from postprocessing.metrics import (
     EXCLUDED_SLIDE,
+    beats_baselines,
     binary_metrics,
+    constant_baselines,
     fold_summary,
     grade_metrics,
     slide_classes,
@@ -466,3 +468,108 @@ def test_slide_metrics_have_no_f1_at_all() -> None:
     classes = pd.Series({"p": "positive", "s1": "safe", "s2": "safe"})
     metrics = slide_metrics(scores, classes, SPECS)
     assert not {"f1", "f1_all_dysplasia"} & set(metrics.columns)
+
+
+def _tile_row(
+    n_pos: int, n_neg: int, auprc: float, f1: float = 0.9
+) -> dict[str, float | int | str]:
+    """The tile metrics of a fold: its counts are real, AUPRC and F1 are set."""
+    target = np.array([1] * n_pos + [0] * n_neg)
+    metrics = binary_metrics(
+        target, np.ones(len(target), "float32"), SPECS, threshold=0.5
+    )
+    return metrics | {"auprc": auprc, "f1": f1}
+
+
+def _baselines(
+    folds: list[dict[str, float | int | str]], low: float = 0.6, within_low: float = 0.6
+) -> pd.DataFrame:
+    aurocs = pd.DataFrame(
+        {"estimate": [0.8, 0.7], "low": [low, within_low]},
+        index=["tile/auroc", "within_slide/normal/auroc"],
+    )
+    table = constant_baselines(pd.DataFrame(folds), aurocs)
+    return table.set_index(["metric", "fold"])
+
+
+@pytest.mark.parametrize(
+    ("n_pos", "n_neg", "majority"),
+    [(7, 3, "dysplasia"), (3, 7, "normal"), (5, 5, "tie")],
+)
+def test_the_constant_baselines_are_what_constant_scores_get(
+    n_pos: int, n_neg: int, majority: str
+) -> None:
+    target = np.array([1] * n_pos + [0] * n_neg)
+    dysplasia, normal = (
+        binary_metrics(target, np.full(10, c, "float32"), SPECS, threshold=0.5)
+        for c in (1.0, 0.0)
+    )
+    table = _baselines([_tile_row(n_pos, n_neg, auprc=0.95)])
+    auroc, auprc = table.loc[("tile/auroc", "mean")], table.loc[("tile/auprc", 0)]
+    f1 = table.loc[("tile/f1", 0)]
+    for constant in (dysplasia, normal):  # one opponent on AUROC and AUPRC
+        assert auroc["all_dysplasia"] == auroc["majority"] == constant["auroc"]
+        assert auprc["all_dysplasia"] == auprc["majority"] == constant["auprc"]
+    assert f1["all_dysplasia"] == pytest.approx(dysplasia["f1"], abs=1e-15)
+    assert f1["majority_class"] == auprc["majority_class"] == majority
+    expected = {"dysplasia": dysplasia["f1"], "normal": normal["f1"], "tie": np.nan}
+    assert f1["majority"] == pytest.approx(expected[majority], abs=1e-15, nan_ok=True)
+
+
+def test_the_auroc_beats_a_constant_only_by_its_lower_bound_above_a_half() -> None:
+    folds = [_tile_row(6, 4, auprc=0.9)]
+    for low, beats in ((0.501, True), (0.5, False), (0.499, False)):
+        row = _baselines(folds, low=low).loc[("tile/auroc", "mean")]
+        assert row["value"] == 0.8 and row["ci_low"] == low
+        assert row["beats"] is beats and row["decides"]
+
+
+def test_the_auprc_of_every_fold_is_held_against_its_own_prevalence() -> None:
+    # 0.65 beats the prevalence 0.6 of fold 0, not the 0.7 of fold 1; fold 2 ties
+    folds = [_tile_row(6, 4, 0.65), _tile_row(7, 3, 0.65), _tile_row(6, 4, 0.6)]
+    rows = _baselines(folds).loc["tile/auprc"]
+    assert rows["all_dysplasia"].tolist() == [0.6, 0.7, 0.6]
+    assert rows["beats"].tolist() == [True, False, False]
+    assert rows["decides"].all()
+
+
+def test_f1_and_the_within_slide_auroc_are_reported_and_never_decide() -> None:
+    table = _baselines([_tile_row(7, 3, auprc=0.9, f1=0.1)], within_low=0.4)
+    assert table.loc[("tile/f1", 0), "value"] == 0.1
+    assert table.loc[("tile/f1", 0), "beats"] is None
+    assert table.loc[("within_slide/normal/auroc", "mean"), "beats"] is False
+    decides = table.index[table["decides"].astype(bool)]
+    assert decides.tolist() == [("tile/auroc", "mean"), ("tile/auprc", 0)]
+
+
+def test_a_value_that_cannot_be_computed_beats_nothing_and_is_no_error() -> None:
+    one_class = binary_metrics(np.ones(3), np.ones(3, "float32"), SPECS, threshold=0.5)
+    empty = binary_metrics(np.ones(0), np.ones(0, "float32"), SPECS, threshold=0.5)
+    table = _baselines([one_class, empty], low=np.nan)
+    assert table.loc[("tile/auroc", "mean"), "beats"] is None
+    assert table.loc["tile/auprc", "beats"].tolist() == [None, None]
+    assert table.loc["tile/auprc", "majority_class"].tolist() == ["dysplasia", ""]
+
+
+@pytest.mark.parametrize(
+    ("low", "auprcs", "f1", "within_low", "expected"),
+    [
+        (0.6, (0.9, 0.9), 0.9, 0.6, (1, 1, 2, 2)),
+        (0.5, (0.9, 0.9), 0.9, 0.6, (0, 0, 2, 2)),  # the AUROC alone fails
+        (0.6, (0.9, 0.5), 0.9, 0.6, (0, 1, 1, 2)),  # one fold's AUPRC alone fails
+        (0.6, (0.9, 0.9), 0.1, 0.4, (1, 1, 2, 2)),  # F1 and within-slide: no say
+        (np.nan, (0.9, 0.9), 0.9, 0.6, (0, 0, 2, 2)),
+        (0.6, (0.9, np.nan), 0.9, 0.6, (0, 1, 1, 1)),
+    ],
+)
+def test_the_model_passes_only_if_every_deciding_row_beats_its_baseline(
+    low: float,
+    auprcs: tuple[float, float],
+    f1: float,
+    within_low: float,
+    expected: tuple[int, int, int, int],
+) -> None:
+    folds = [_tile_row(6, 4, auprc, f1) for auprc in auprcs]
+    table = _baselines(folds, low=low, within_low=within_low).reset_index()
+    keys = ("passed", "tile_auroc_beats", "n_folds_auprc_above_prevalence", "n_folds")
+    assert beats_baselines(table) == dict(zip(keys, expected, strict=True))
