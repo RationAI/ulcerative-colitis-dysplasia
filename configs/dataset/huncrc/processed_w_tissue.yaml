@@ -3,4 +3,4 @@ defaults:
   - _self_
 
 mlflow_uris:
-  tissue: mlflow-artifacts:/168/<TISSUE_RUN>/artifacts/tissue_masks
+  tissue: mlflow-artifacts:/168/38d94e619a94483c948e804a6fd9618a/artifacts/tissue_masks
