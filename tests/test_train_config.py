@@ -112,6 +112,7 @@ def test_one_option_sets_the_embedding_model_and_its_size(
     data = config.data
     assert data.embedding_model == embedding_model
     assert config.metadata.hyperparams.embedding_model == embedding_model
+    assert config.metadata.run_name.startswith(f"HunCRC {embedding_model} ")
     uris = config.dataset.mlflow_uris.embeddings[embedding_model]
     assert data.train.uri == data.val.uri == data.predict.uri == uris.train
     model = instantiate(config.model)
@@ -243,7 +244,7 @@ def test_python_m_ml_trains_and_logs_a_checkpoint(tmp_path: Path) -> None:
     assert experiment is not None
     (run,) = client.search_runs([experiment.experiment_id])
     assert run.info.status == "FINISHED"
-    assert run.info.run_name == "HunCRC linear fold 1"
+    assert run.info.run_name == "HunCRC prov-gigapath linear fold 1"
     assert run.data.params["seed"] == run.data.params["val_fold"] == "1"
     assert run.data.params["env/torch"] == torch.__version__  # logged by main
     history = client.get_metric_history(run.info.run_id, "validation/AUPRC")
@@ -413,9 +414,9 @@ def test_a_shuffled_run_says_so_in_its_name(experiment: str) -> None:
     head = experiment.split("/")[1]
     real_name, real_description = names()
     assert real_name == (
-        f"HunCRC {head} predict fold 1"
+        f"HunCRC prov-gigapath {head} predict fold 1"
         if experiment.startswith("predict")
-        else f"HunCRC {head} fold 1"
+        else f"HunCRC prov-gigapath {head} fold 1"
     )  # unchanged by the shuffle_seed key
     assert real_description.endswith("validation fold 1.")
     name, description = names("data.train.shuffle_seed=0")  # 0 is a seed, not off
@@ -465,7 +466,7 @@ def test_untrained_heads_are_written_to_untrained_not_predictions() -> None:
 
 def test_the_untrained_run_says_so_in_its_name() -> None:
     metadata = _experiment("predict/untrained").metadata
-    assert metadata.run_name == "HunCRC linear untrained heads fold 1"
+    assert metadata.run_name == "HunCRC prov-gigapath linear untrained heads fold 1"
     assert metadata.description == (
         "50 untrained linear heads over the scaler of the HunCRC linear "
         "classifier of validation fold 1, the null of the shuffled-label check."
@@ -476,21 +477,21 @@ def test_the_untrained_run_says_so_in_its_name() -> None:
 @pytest.mark.parametrize(
     ("experiment", "name", "description"),
     [
-        ("train/linear", "HunCRC linear fold 1", "validation fold 1."),
-        ("train/mlp", "HunCRC mlp fold 1", "validation fold 1."),
+        ("train/linear", "HunCRC prov-gigapath linear fold 1", "validation fold 1."),
+        ("train/mlp", "HunCRC prov-gigapath mlp fold 1", "validation fold 1."),
         (
             "predict/linear",
-            "HunCRC linear predict fold 1",
+            "HunCRC prov-gigapath linear predict fold 1",
             "Tile predictions of the HunCRC linear classifier of validation fold 1.",
         ),
         (
             "predict/mlp",
-            "HunCRC mlp predict fold 1",
+            "HunCRC prov-gigapath mlp predict fold 1",
             "Tile predictions of the HunCRC mlp classifier of validation fold 1.",
         ),
     ],
 )
-def test_the_real_run_names_are_unchanged(
+def test_the_real_run_names(
     experiment: str, name: str, description: str
 ) -> None:
     metadata = _experiment(experiment).metadata

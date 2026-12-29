@@ -18,7 +18,7 @@ data:
     cap_seed: 0
 
 metadata:
-  run_name: "HunCRC ${metadata.hyperparams.head} fold ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}"
+  run_name: "HunCRC ${data.embedding_model} ${metadata.hyperparams.head} fold ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}"
   description: >-
     HunCRC tile classifier (${metadata.hyperparams.head} head) on frozen
     ${data.embedding_model} embeddings, validation fold
