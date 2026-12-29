@@ -258,6 +258,84 @@ def test_python_m_ml_trains_and_logs_a_checkpoint(tmp_path: Path) -> None:
     assert "configs/config-resolved.yaml" in configs
 
 
+def _run_ml(tmp_path: Path, *overrides: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "ml", *overrides],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": os.environ.get("HOME", str(tmp_path)),
+            "PYTHONPATH": str(REPO),
+            "MLFLOW_TRACKING_URI": f"sqlite:///{tmp_path / 'mlflow.db'}",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _virchow2_overrides(tmp_path: Path, *choice: str) -> list[str]:
+    """The smoke run on 2560-d embeddings, the size only from ``choice``."""
+    split = _write_split(tmp_path / "virchow2", dim=2560)
+    return [
+        *(
+            o
+            for o in _smoke_overrides(tmp_path, max_epochs=1)
+            if not o.startswith(("model.in_features=", "dataset."))
+        ),
+        f"dataset.mlflow_uris.embeddings.virchow2.train={split}",
+        *choice,
+    ]
+
+
+def test_python_m_ml_trains_and_predicts_with_virchow2(tmp_path: Path) -> None:
+    overrides = _virchow2_overrides(tmp_path, "ml/embedding=virchow2")
+    result = _run_ml(tmp_path, *overrides)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    client = MlflowClient(f"sqlite:///{tmp_path / 'mlflow.db'}")
+    experiment = client.get_experiment_by_name("test")
+    assert experiment is not None
+    (training,) = client.search_runs([experiment.experiment_id])
+    assert training.info.run_name == "HunCRC virchow2 linear fold 1"
+    assert training.data.params["embedding_model"] == "virchow2"
+    (best,) = client.list_artifacts(training.info.run_id, "checkpoints")
+    checkpoint = client.download_artifacts(
+        training.info.run_id, f"{best.path}/checkpoint.ckpt"
+    )
+    state = torch.load(checkpoint, weights_only=True)["state_dict"]
+    assert state["mean"].shape == (2560,)
+    assert state["decode_head.proj.weight"].shape == (1, 2560)
+
+    overrides[0] = "+experiment=ml/predict/linear"
+    result = _run_ml(tmp_path, *overrides, f'checkpoint="{checkpoint}"')
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    (prediction,) = (
+        run
+        for run in client.search_runs([experiment.experiment_id])
+        if run.info.run_id != training.info.run_id
+    )
+    assert prediction.info.run_name == "HunCRC virchow2 linear predict fold 1"
+    files = client.list_artifacts(prediction.info.run_id, "predictions")
+    assert [f.path for f in files] == [
+        "predictions/103.parquet",
+        "predictions/104.parquet",
+    ]
+
+
+def test_the_embedding_model_without_its_size_fails(tmp_path: Path) -> None:
+    # past ml/embedding: 2560-d data, but still the 1536 of the default
+    overrides = _virchow2_overrides(tmp_path, "data.embedding_model=virchow2")
+    result = _run_ml(tmp_path, *overrides)
+    assert result.returncode != 0
+    assert "(1536) must match the size of tensor b (2560)" in result.stderr
+    client = MlflowClient(f"sqlite:///{tmp_path / 'mlflow.db'}")
+    experiment = client.get_experiment_by_name("test")
+    assert experiment is not None
+    (run,) = client.search_runs([experiment.experiment_id])
+    assert run.info.status == "FAILED"
+    assert not client.list_artifacts(run.info.run_id, "checkpoints")
+
+
 def test_main_applies_the_mlflow_compat_patch_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -491,9 +569,7 @@ def test_the_untrained_run_says_so_in_its_name() -> None:
         ),
     ],
 )
-def test_the_real_run_names(
-    experiment: str, name: str, description: str
-) -> None:
+def test_the_real_run_names(experiment: str, name: str, description: str) -> None:
     metadata = _experiment(experiment).metadata
     assert metadata.run_name == name
     assert metadata.description.endswith(description)
