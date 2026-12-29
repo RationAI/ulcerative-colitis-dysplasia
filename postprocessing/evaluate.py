@@ -30,6 +30,9 @@ fold without a slide with both has no value there, so that CI is NaN);
 and the breakdowns by slide category and tissue (§11). The ``notes`` table
 says how to read them. Slides of a safe category with dysplasia tiles are
 listed on their own: that is a finding, not noise.
+
+``baselines/summary`` holds the model against the constant baselines of §9,
+"predict all dysplasia" and the majority class (``constant_baselines``).
 """
 
 import tempfile
@@ -61,6 +64,8 @@ from postprocessing.breakdowns import (
 )
 from postprocessing.metrics import (
     AVERAGEABLE_PREFIXES,
+    beats_baselines,
+    constant_baselines,
     fold_summary,
     grade_metrics,
     slide_classes,
@@ -107,7 +112,9 @@ NOTES = {
     " n is expected. No definition is the primary one: that decision is open.",
     "shortcut": "No verdict: the pass limit of the shortcut test is open for the"
     " pathologists (protocol §13). In MLflow, n_folds next to a fraction counts the"
-    " folds with a value: the mean leaves out a fold without tiles in the group.",
+    " folds with a value: the mean leaves out a fold without tiles in the group."
+    " n_valid counts the bootstrap replicates behind the CI, as in the bootstrap"
+    " table: a replicate without a value is left out.",
     "shortcut_carcinoma": "carcinoma_with_normal and normal_with_carcinoma take only"
     " the slides with both, of every class but excluded, so adenoma and CRC slides"
     " without LG/HG (unlabelled) count too. A carcinoma tile is one that one of the"
@@ -119,6 +126,11 @@ NOTES = {
     " exclude, lymphovascular_invasion too; a named tissue takes the tiles one of its"
     " columns covers fully, over whatever area the tiling measured that column on."
     " The aggregate is not the sum of the named rows.",
+    "baselines": "Predict all dysplasia and the majority class are both constant:"
+    " AUROC 0.5 and AUPRC = the prevalence for either, so beating one there is"
+    " beating the other. Only the rows with decides count; F1 and the within-slide"
+    " AUROC are reported. An empty beats is a value that cannot be computed, or F1."
+    " Beating a constant does not rule out the shortcut through the slide type.",
     "per_slide_median": "A slide enters the median at min_tiles_per_class original"
     " tiles of each class. A slide drawn twice by the bootstrap brings the same"
     " tiles twice, not new ones, so the limit is never counted on drawn tiles.",
@@ -385,6 +397,10 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             n_resamples=config.n_resamples,
             seed=config.bootstrap_seed,
         )
+        baselines = constant_baselines(
+            tile_table,
+            ci.loc[["tile/auroc", *(f"within_slide/{name}/auroc" for name in rules)]],
+        )
         tables = {
             "tiles/per_fold": tile_table,
             "tiles/summary": fold_summary(tile_table),
@@ -418,6 +434,7 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             ),
             "notes": pd.Series(NOTES, name="note").rename_axis("topic").to_frame(),
             "bootstrap": ci,
+            "baselines/summary": baselines,
             "provenance/thresholds": pd.DataFrame(
                 {
                     "threshold": dict(config.thresholds),
@@ -452,7 +469,7 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
         for name, table in tables.items():
             path = out / f"{name}.csv"
             path.parent.mkdir(parents=True, exist_ok=True)
-            table.to_csv(path, index=name != "inputs")
+            table.to_csv(path, index=name not in ("inputs", "baselines/summary"))
         logger.log_artifacts(str(out), "evaluation")
 
     main_slides = classes[classes.isin(["positive", "safe"])]
@@ -490,7 +507,11 @@ def main(config: DictConfig, logger: MLFlowLogger) -> None:
             headline[f"{key}/ci_low"] = ci.loc[key, "low"]
             headline[f"{key}/ci_high"] = ci.loc[key, "high"]
             headline[f"{key}/n_folds"] = fractions["fraction_above_threshold"].count()
+            headline[f"{key}/n_valid"] = ci.loc[key, "n_valid"]
     headline["slide/n_positive_on_safe_category"] = len(positive_on_safe)
+    headline |= {
+        f"baselines/{key}": value for key, value in beats_baselines(baselines).items()
+    }
     logger.log_metrics({k: float(v) for k, v in headline.items()})
 
 

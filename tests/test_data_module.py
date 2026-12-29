@@ -51,6 +51,7 @@ def _write_split(
     dead: bool = False,
     excluded: bool = False,
     folds: bool = True,
+    dim: int = DIM,
 ) -> str:
     """A train split artifact.
 
@@ -58,7 +59,7 @@ def _write_split(
     dimension nearly constant (std ~1e-9). ``excluded`` adds the excluded
     slide 043 and a serrated slide 107 to fold 1, and a carcinoma tile
     (label -1) to slide 103. Without ``folds`` the slide table has no fold
-    column, as in test_preliminary.
+    column, as in test_preliminary. ``dim`` is the size of the embeddings.
     """
     rng = np.random.default_rng(0)
     # name, fold, positives, negatives, category, polyp_type
@@ -85,7 +86,7 @@ def _write_split(
                 tile["adenocarcinoma"] = 1.0
             tile["annotation"] = float(kind != "neg")
             tile["dist_to_lesion_um"] = 1000.0 if kind == "neg" else 0.0
-            embedding = 3 + 2 * rng.normal(size=DIM) + offset
+            embedding = 3 + 2 * rng.normal(size=dim) + offset
             if dead:
                 embedding[-1] = 1e-9 * rng.normal()
             rows.append(tile | {"embedding": embedding.tolist()})

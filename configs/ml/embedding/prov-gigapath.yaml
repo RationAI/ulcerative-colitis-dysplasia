@@ -1,0 +1,8 @@
+# @package _global_
+# The embedding model and the size of its embedding, always set together.
+
+data:
+  embedding_model: prov-gigapath
+
+model:
+  in_features: 1536

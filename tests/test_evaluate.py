@@ -184,6 +184,38 @@ def _evaluation(tmp_path: Path) -> tuple[Any, dict[str, pd.DataFrame]]:
     return run, tables
 
 
+def _check_baselines(run: Any, tables: dict[str, pd.DataFrame], passed: bool) -> None:
+    """The constant baselines (§9) against the tables and MLflow metrics they come from."""
+    table = tables["baselines/summary"].set_index(["metric", "fold"])
+    tiles = tables["tiles/per_fold"].set_index("fold")
+    ci = tables["bootstrap"].set_index("Unnamed: 0")
+    means = table.xs("mean", level="fold")
+    assert set(means.index) == {
+        "tile/auroc",
+        "within_slide/normal/auroc",
+        "within_slide/strict_full_tile/auroc",
+        "within_slide/strict_distance/auroc",
+    }
+    for key, row in means.iterrows():
+        assert row["value"] == pytest.approx(ci.loc[key, "estimate"], nan_ok=True)
+        assert row["ci_low"] == pytest.approx(ci.loc[key, "low"], nan_ok=True)
+        assert row["decides"] == (key == "tile/auroc")
+    for fold, tile in tiles.iterrows():
+        auprc = table.loc[("tile/auprc", str(fold))]
+        assert auprc["value"] == tile["auprc"]
+        assert auprc["all_dysplasia"] == auprc["majority"] == tile["prevalence"]
+        assert auprc["majority_class"] == "normal"  # 3 of 8, or 6 of 16 tiles
+        f1 = table.loc[("tile/f1", str(fold))]
+        assert (f1["value"], f1["majority"]) == (tile["f1"], 0)
+        assert f1["all_dysplasia"] == tile["f1_all_dysplasia"]
+    metrics = run.data.metrics
+    above = int((tiles["auprc"] > tiles["prevalence"]).sum())
+    assert metrics["baselines/passed"] == passed
+    assert metrics["baselines/tile_auroc_beats"] == (ci.loc["tile/auroc", "low"] > 0.5)
+    assert metrics["baselines/n_folds_auprc_above_prevalence"] == above
+    assert metrics["baselines/n_folds"] == 2
+
+
 def _check_averaging_decisions(run: Any, tables: dict[str, pd.DataFrame]) -> None:
     """Every name the stage wrote has a decision on averaging (test_averageable)."""
     columns = {canonical(c) for table in tables.values() for c in table.columns}
@@ -444,6 +476,7 @@ def test_python_m_postprocessing_evaluate_on_the_validation_folds(
         "shortcut",
         "shortcut_carcinoma",
         "breakdowns",
+        "baselines",
         "per_slide_median",
     }
     assert {
@@ -461,6 +494,7 @@ def test_python_m_postprocessing_evaluate_on_the_validation_folds(
         fractions = rows["fraction_above_threshold"]
         if group != "negative_in_safe":
             assert metrics[f"{key}/n_folds"] == fractions.count(), key
+            assert metrics[f"{key}/n_valid"] == ci.loc[key, "n_valid"], key
             assert {f"{key}/{s}" for s in ("mean", "ci_low", "ci_high")} <= set(metrics)
         if fractions.count() == 2:
             assert ci.loc[key, "estimate"] == pytest.approx(fractions.mean()), key
@@ -472,6 +506,7 @@ def test_python_m_postprocessing_evaluate_on_the_validation_folds(
     both = "shortcut/normal/carcinoma_with_normal/fraction_above_threshold"
     assert metrics[f"{both}/n_folds"] == 2
     assert metrics[f"{both}/mean"] == pytest.approx((2 / 3 + 1.0) / 2)
+    assert 0 < metrics[f"{both}/n_valid"] < 20  # some of the 20 replicates are NaN
     # the median is weighted by the draws: a fold whose positive slide was not
     # drawn has no median, exactly as its pooled AUROC has no tiles
     pooled_auroc, median = (
@@ -491,6 +526,7 @@ def test_python_m_postprocessing_evaluate_on_the_validation_folds(
         "['adenocarcinoma', 'suspicious_for_invasion', 'tumor_necrosis']"
     )
     _check_averaging_decisions(run, tables)
+    _check_baselines(run, tables, passed=True)
 
 
 def test_python_m_postprocessing_evaluate_on_test_preliminary(tmp_path: Path) -> None:
@@ -523,6 +559,7 @@ def test_python_m_postprocessing_evaluate_on_test_preliminary(tmp_path: Path) ->
             wide.append(key)
     assert wide, "every shortcut CI is a point or NaN: a low/high swap would pass"
     _check_averaging_decisions(run, tables)
+    _check_baselines(run, tables, passed=True)
 
 
 @pytest.mark.parametrize(

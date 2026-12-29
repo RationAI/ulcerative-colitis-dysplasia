@@ -16,7 +16,7 @@ trainer:
       artifact_path: untrained
 
 metadata:
-  run_name: "HunCRC ${metadata.hyperparams.head} untrained heads fold ${data.train.val_fold}"
+  run_name: "HunCRC ${data.embedding_model} ${metadata.hyperparams.head} untrained heads fold ${data.train.val_fold}"
   description: >-
     ${model.n_heads} untrained ${metadata.hyperparams.head} heads over the
     scaler of the HunCRC ${metadata.hyperparams.head} classifier of validation

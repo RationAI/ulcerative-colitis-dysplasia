@@ -86,6 +86,54 @@ def test_the_model_config_builds_the_classifier(experiment: str) -> None:
     assert [(m.in_features, m.out_features) for m in linear] == expected
 
 
+EXPERIMENTS = (
+    "train/linear",
+    "train/mlp",
+    "predict/linear",
+    "predict/mlp",
+    "predict/untrained",
+)
+
+
+@pytest.mark.parametrize("experiment", EXPERIMENTS)
+@pytest.mark.parametrize(
+    ("choice", "embedding_model", "dim"),
+    [
+        ([], "prov-gigapath", 1536),
+        (["ml/embedding=prov-gigapath"], "prov-gigapath", 1536),
+        (["ml/embedding=virchow2"], "virchow2", 2560),
+    ],
+    ids=["default", "prov-gigapath", "virchow2"],
+)
+def test_one_option_sets_the_embedding_model_and_its_size(
+    experiment: str, choice: list[str], embedding_model: str, dim: int
+) -> None:
+    config = _experiment(experiment, *choice)
+    data = config.data
+    assert data.embedding_model == embedding_model
+    assert config.metadata.hyperparams.embedding_model == embedding_model
+    assert config.metadata.run_name.startswith(f"HunCRC {embedding_model} ")
+    uris = config.dataset.mlflow_uris.embeddings[embedding_model]
+    assert data.train.uri == data.val.uri == data.predict.uri == uris.train
+    model = instantiate(config.model)
+    assert model.mean.shape == model.scale.shape == (dim,)
+    heads = model.heads if experiment == "predict/untrained" else [model.decode_head]
+    for head in heads:
+        first = next(m for m in head.modules() if isinstance(m, nn.Linear))
+        assert first.in_features == dim
+
+
+def test_the_embedding_option_changes_nothing_else() -> None:
+    def rest(choice: str) -> Any:
+        config = _experiment("train/mlp", choice)
+        config.data.embedding_model = "same"
+        config.dataset.mlflow_uris.embeddings = {"same": {"train": "uri"}}
+        config.model.in_features = 1
+        return OmegaConf.to_container(config, resolve=True)
+
+    assert rest("ml/embedding=virchow2") == rest("ml/embedding=prov-gigapath")
+
+
 @pytest.mark.parametrize("experiment", ["linear", "mlp"])
 def test_the_unweighted_variant_is_an_override(experiment: str) -> None:
     config = _compose(experiment, *RUN_INPUTS, "model.class_weighting=false")
@@ -196,7 +244,7 @@ def test_python_m_ml_trains_and_logs_a_checkpoint(tmp_path: Path) -> None:
     assert experiment is not None
     (run,) = client.search_runs([experiment.experiment_id])
     assert run.info.status == "FINISHED"
-    assert run.info.run_name == "HunCRC linear fold 1"
+    assert run.info.run_name == "HunCRC prov-gigapath linear fold 1"
     assert run.data.params["seed"] == run.data.params["val_fold"] == "1"
     assert run.data.params["env/torch"] == torch.__version__  # logged by main
     history = client.get_metric_history(run.info.run_id, "validation/AUPRC")
@@ -208,6 +256,84 @@ def test_python_m_ml_trains_and_logs_a_checkpoint(tmp_path: Path) -> None:
     ]
     configs = {a.path for a in client.list_artifacts(run.info.run_id, "configs")}
     assert "configs/config-resolved.yaml" in configs
+
+
+def _run_ml(tmp_path: Path, *overrides: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "ml", *overrides],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": os.environ.get("HOME", str(tmp_path)),
+            "PYTHONPATH": str(REPO),
+            "MLFLOW_TRACKING_URI": f"sqlite:///{tmp_path / 'mlflow.db'}",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _virchow2_overrides(tmp_path: Path, *choice: str) -> list[str]:
+    """The smoke run on 2560-d embeddings, the size only from ``choice``."""
+    split = _write_split(tmp_path / "virchow2", dim=2560)
+    return [
+        *(
+            o
+            for o in _smoke_overrides(tmp_path, max_epochs=1)
+            if not o.startswith(("model.in_features=", "dataset."))
+        ),
+        f"dataset.mlflow_uris.embeddings.virchow2.train={split}",
+        *choice,
+    ]
+
+
+def test_python_m_ml_trains_and_predicts_with_virchow2(tmp_path: Path) -> None:
+    overrides = _virchow2_overrides(tmp_path, "ml/embedding=virchow2")
+    result = _run_ml(tmp_path, *overrides)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    client = MlflowClient(f"sqlite:///{tmp_path / 'mlflow.db'}")
+    experiment = client.get_experiment_by_name("test")
+    assert experiment is not None
+    (training,) = client.search_runs([experiment.experiment_id])
+    assert training.info.run_name == "HunCRC virchow2 linear fold 1"
+    assert training.data.params["embedding_model"] == "virchow2"
+    (best,) = client.list_artifacts(training.info.run_id, "checkpoints")
+    checkpoint = client.download_artifacts(
+        training.info.run_id, f"{best.path}/checkpoint.ckpt"
+    )
+    state = torch.load(checkpoint, weights_only=True)["state_dict"]
+    assert state["mean"].shape == (2560,)
+    assert state["decode_head.proj.weight"].shape == (1, 2560)
+
+    overrides[0] = "+experiment=ml/predict/linear"
+    result = _run_ml(tmp_path, *overrides, f'checkpoint="{checkpoint}"')
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    (prediction,) = (
+        run
+        for run in client.search_runs([experiment.experiment_id])
+        if run.info.run_id != training.info.run_id
+    )
+    assert prediction.info.run_name == "HunCRC virchow2 linear predict fold 1"
+    files = client.list_artifacts(prediction.info.run_id, "predictions")
+    assert [f.path for f in files] == [
+        "predictions/103.parquet",
+        "predictions/104.parquet",
+    ]
+
+
+def test_the_embedding_model_without_its_size_fails(tmp_path: Path) -> None:
+    # past ml/embedding: 2560-d data, but still the 1536 of the default
+    overrides = _virchow2_overrides(tmp_path, "data.embedding_model=virchow2")
+    result = _run_ml(tmp_path, *overrides)
+    assert result.returncode != 0
+    assert "(1536) must match the size of tensor b (2560)" in result.stderr
+    client = MlflowClient(f"sqlite:///{tmp_path / 'mlflow.db'}")
+    experiment = client.get_experiment_by_name("test")
+    assert experiment is not None
+    (run,) = client.search_runs([experiment.experiment_id])
+    assert run.info.status == "FAILED"
+    assert not client.list_artifacts(run.info.run_id, "checkpoints")
 
 
 def test_main_applies_the_mlflow_compat_patch_once(
@@ -366,9 +492,9 @@ def test_a_shuffled_run_says_so_in_its_name(experiment: str) -> None:
     head = experiment.split("/")[1]
     real_name, real_description = names()
     assert real_name == (
-        f"HunCRC {head} predict fold 1"
+        f"HunCRC prov-gigapath {head} predict fold 1"
         if experiment.startswith("predict")
-        else f"HunCRC {head} fold 1"
+        else f"HunCRC prov-gigapath {head} fold 1"
     )  # unchanged by the shuffle_seed key
     assert real_description.endswith("validation fold 1.")
     name, description = names("data.train.shuffle_seed=0")  # 0 is a seed, not off
@@ -418,7 +544,7 @@ def test_untrained_heads_are_written_to_untrained_not_predictions() -> None:
 
 def test_the_untrained_run_says_so_in_its_name() -> None:
     metadata = _experiment("predict/untrained").metadata
-    assert metadata.run_name == "HunCRC linear untrained heads fold 1"
+    assert metadata.run_name == "HunCRC prov-gigapath linear untrained heads fold 1"
     assert metadata.description == (
         "50 untrained linear heads over the scaler of the HunCRC linear "
         "classifier of validation fold 1, the null of the shuffled-label check."
@@ -429,23 +555,21 @@ def test_the_untrained_run_says_so_in_its_name() -> None:
 @pytest.mark.parametrize(
     ("experiment", "name", "description"),
     [
-        ("train/linear", "HunCRC linear fold 1", "validation fold 1."),
-        ("train/mlp", "HunCRC mlp fold 1", "validation fold 1."),
+        ("train/linear", "HunCRC prov-gigapath linear fold 1", "validation fold 1."),
+        ("train/mlp", "HunCRC prov-gigapath mlp fold 1", "validation fold 1."),
         (
             "predict/linear",
-            "HunCRC linear predict fold 1",
+            "HunCRC prov-gigapath linear predict fold 1",
             "Tile predictions of the HunCRC linear classifier of validation fold 1.",
         ),
         (
             "predict/mlp",
-            "HunCRC mlp predict fold 1",
+            "HunCRC prov-gigapath mlp predict fold 1",
             "Tile predictions of the HunCRC mlp classifier of validation fold 1.",
         ),
     ],
 )
-def test_the_real_run_names_are_unchanged(
-    experiment: str, name: str, description: str
-) -> None:
+def test_the_real_run_names(experiment: str, name: str, description: str) -> None:
     metadata = _experiment(experiment).metadata
     assert metadata.run_name == name
     assert metadata.description.endswith(description)
