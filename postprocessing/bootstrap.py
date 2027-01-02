@@ -40,9 +40,8 @@ def _percentile(values: pd.Series, q: float) -> float:
 def _case_codes(slides: pd.Index, cases: pd.Series) -> np.ndarray:
     """The case of every slide as a number, in the order of ``slides``.
 
-    The cases are numbered by their first slide, not by their name: with one
-    slide per case the draw is then the slide bootstrap's. The messages give
-    counts only, because the names of slides and cases may be sensitive.
+    The messages give counts only, because the names of slides and cases may be
+    sensitive.
     """
     repeated = cases.index[cases.index.duplicated()].nunique()
     if repeated:
@@ -94,6 +93,8 @@ def bootstrap(
     contents: dict[int, set[str]] = {}
     for code, stratum in zip(unit, strata, strict=True):
         contents.setdefault(int(code), set()).add(stratum)
+    # in the order of the first slide of each case, not of the case names: with one
+    # slide per case the draw is then exactly the slide bootstrap's
     compositions = {code: tuple(sorted(content)) for code, content in contents.items()}
     groups = {
         composition: [code for code, c in compositions.items() if c == composition]
