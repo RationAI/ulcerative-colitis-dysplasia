@@ -82,18 +82,24 @@ def _slide_draws(strata: pd.Series, n_resamples: int, seed: int) -> list[pd.Seri
 
 
 def test_the_slide_bootstrap_matches_a_written_out_draw_exactly() -> None:
-    draws = _slide_draws(STRATA, 200, seed=5)
+    # the first slide is not in the first stratum: the strata are drawn by name
+    strata = pd.concat([pd.Series({"a1": "safe"}), STRATA])
+    values_of = pd.concat([pd.Series({"a1": 0.3}), VALUES])
+    draws = _slide_draws(strata, 200, seed=5)
     seen: list[pd.Series] = []
+
+    def value(counts: pd.Series) -> float:
+        return float((values_of * counts).sum() / counts.sum())
 
     def mean(counts: pd.Series) -> dict[str, float]:
         seen.append(counts)
-        return _mean(counts)
+        return {"mean": value(counts)}
 
-    result = bootstrap(STRATA, mean, n_resamples=200, seed=5)
+    result = bootstrap(strata, mean, n_resamples=200, seed=5)
     assert len(seen) == len(draws) == 201
     for got, expected in zip(seen, draws, strict=True):
         pd.testing.assert_series_equal(got, expected)
-    values = [_mean(counts)["mean"] for counts in draws]
+    values = [value(counts) for counts in draws]
     expected_table = pd.DataFrame(
         {
             "estimate": values[0],
@@ -102,7 +108,7 @@ def test_the_slide_bootstrap_matches_a_written_out_draw_exactly() -> None:
             "n_valid": 200,
             "n_resamples": 200,
             "n_positive": 3,
-            "n_safe": 2,
+            "n_safe": 3,
         },
         index=["mean"],
     )
@@ -298,10 +304,14 @@ def test_the_case_draw_does_not_depend_on_the_row_order() -> None:
 
 
 def test_a_slide_outside_the_strata_is_not_drawn() -> None:
-    table, replicates = _case_replicates(CASE_STRATA.drop("s07"), CASES)
-    assert all("s07" not in counts.index for counts in replicates)
+    # s13 is outside too, and its case is not known
+    cases = pd.concat([CASES, pd.Series({"s13": None})])
+    table, replicates = _case_replicates(CASE_STRATA.drop("s07"), cases)
+    assert all(counts.index.equals(replicates[0].index) for counts in replicates)
+    assert not {"s07", "s13"} & set(replicates[0].index)
     # its case stays with the other two slides
     assert table.loc["positives", "n_cases"] == 7
+    assert table.loc["positives", "n_slides"] == 11
     assert table.loc["positives", "n_slides_negative+positive"] == 4
 
 
