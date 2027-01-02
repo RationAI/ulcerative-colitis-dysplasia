@@ -317,6 +317,71 @@ def test_huncrc_config_instantiates() -> None:
     ]
 
 
+# --- IKEM ---------------------------------------------------------------------
+
+
+IKEM: LabelConfig = instantiate(OmegaConf.load(REPO / "configs/labels/ikem.yaml"))
+#: id -> annot_path; no category, polyp_type or distance, as IKEM has none to use
+IKEM_SLIDES = Dataset.from_dict(
+    {
+        "id": ["annotated", "negative"],
+        "path": ["/d/900001_1_HE_A.czi", "/d/900002_1_HE_A.czi"],
+        "annot_path": ["/a/900001_1_HE_A.json", "NEGATIVE"],
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("slide_id", "lg", "hg", "expected"),
+    [
+        pytest.param("annotated", 0.5, 0.0, (POSITIVE, ""), id="LG at the minimum"),
+        pytest.param("annotated", 0.0, 0.5, (POSITIVE, ""), id="HG at the minimum"),
+        pytest.param(
+            "annotated", 0.49, 0.0, (EXCLUDED, "ambiguous_coverage"), id="LG below"
+        ),
+        pytest.param(
+            "annotated", 0.3, 0.3, (EXCLUDED, "ambiguous_coverage"), id="max, not sum"
+        ),
+        pytest.param(
+            "annotated", 0.0, 0.0, (EXCLUDED, "unlabelled"), id="unannotated tile"
+        ),
+        pytest.param("negative", 0.0, 0.0, (NEGATIVE, ""), id="negative slide"),
+    ],
+)
+def test_ikem_rules(
+    slide_id: str, lg: float, hg: float, expected: tuple[int, str]
+) -> None:
+    tile = {
+        "slide_id": slide_id,
+        "lowgrade_dysplasia": lg,
+        "highgrade_dysplasia": hg,
+        "annotation": lg + hg,
+    }
+    out = assign_labels(Dataset.from_list([tile]), IKEM_SLIDES, IKEM)
+    assert _outcomes(out) == [expected]
+
+
+def test_the_category_column_decides_both_category_rules() -> None:
+    """Every slide has category "negative"; only the configured column counts."""
+    slides = SLIDES.remove_columns("category").to_pandas()
+    slides = slides.assign(category="negative", group=["a", "b", *"cccc"])
+    config = _config(
+        negative={
+            "category_column": "group",
+            "categories": ("a",),
+            "unlabelled_on_categories": ("b",),
+        }
+    )
+    tiles = [
+        _tile(slide_id=slide, normal=normal, annotation=normal)
+        for slide in ("h1", "h2", "h4")
+        for normal in (1.0, 0.0)
+    ]
+    data = Dataset.from_list(tiles)
+    out = assign_labels(data, Dataset.from_pandas(slides), config)
+    assert out["label"] == [NEGATIVE, EXCLUDED, NEGATIVE, NEGATIVE, EXCLUDED, EXCLUDED]
+
+
 # --- labelled tiles -----------------------------------------------------------
 
 

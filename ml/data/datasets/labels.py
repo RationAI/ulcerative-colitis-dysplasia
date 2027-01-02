@@ -4,8 +4,8 @@ The same code serves both cohorts; every decision is in the label config
 (``configs/labels/``), so each variant is its own experiment. The tile columns
 are the ones preprocessing writes: one coverage column per class in
 ``dataset.target_groups`` and ``annotation`` (tiling) and ``dist_to_lesion_um``
-(filter_tiles, IBD-45). Slide information (``category``, ``polyp_type``) comes
-from the slide table.
+(filter_tiles, IBD-45). Slide information (``category`` or another
+``negative.category_column``, ``polyp_type``) comes from the slide table.
 """
 
 from collections.abc import Iterable, Mapping
@@ -54,6 +54,8 @@ class Negative:
       or
     * it has no class other than ``classes`` (also no annotation at all) on a
       slide whose category is in ``unlabelled_on_categories``.
+
+    A slide's category is its value in ``category_column`` of the slide table.
     """
 
     classes: tuple[str, ...] = ()
@@ -61,6 +63,7 @@ class Negative:
     categories: tuple[str, ...] | None = None
     unlabelled_on_categories: tuple[str, ...] = ()
     min_dist_to_lesion_um: float = 0.0
+    category_column: str = "category"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -194,9 +197,9 @@ def excluded_slide_names(slides: Dataset | pd.DataFrame, exclude: Exclude) -> se
 def assign_labels(tiles: Dataset, slides: Dataset, config: LabelConfig) -> Dataset:
     """Add ``label`` (1, 0 or -1) and ``reason`` (why -1, else "") to every tile.
 
-    ``slides`` is the slide table (``id``, ``path``, and ``category`` /
-    ``polyp_type`` when the config uses them); slide names are the ``path``
-    stems.
+    ``slides`` is the slide table (``id``, ``path``, and
+    ``negative.category_column`` / ``polyp_type`` when the config uses them);
+    slide names are the ``path`` stems.
 
     Raises:
         ValueError: If a tile's slide is not in ``slides``.
@@ -209,7 +212,9 @@ def assign_labels(tiles: Dataset, slides: Dataset, config: LabelConfig) -> Datas
     neg = config.negative
     uses_category = neg.categories is not None or neg.unlabelled_on_categories
     slide_category = (
-        dict(zip(ids, slides["category"], strict=True)) if uses_category else {}
+        dict(zip(ids, slides[neg.category_column], strict=True))
+        if uses_category
+        else {}
     )
 
     known = set(ids)

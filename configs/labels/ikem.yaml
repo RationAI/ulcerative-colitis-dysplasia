@@ -1,0 +1,15 @@
+# Label rules for IKEM. Only dysplasia is annotated, so an unannotated tile is
+# negative only on a slide without annotations; on an annotated slide it is
+# unknown and stays -1. No distance: no negative shares a slide with a lesion.
+_target_: ml.data.datasets.labels.LabelConfig
+_convert_: all
+positive:
+  _target_: ml.data.datasets.labels.Positive
+  classes: [lowgrade_dysplasia, highgrade_dysplasia]
+  min_coverage: 0.5 # preliminary; 0 < coverage < 0.5 stays -1
+negative:
+  _target_: ml.data.datasets.labels.Negative
+  category_column: annot_path # preprocessing writes NEGATIVE for "no annotation"
+  unlabelled_on_categories: [NEGATIVE]
+exclude:
+  _target_: ml.data.datasets.labels.Exclude
