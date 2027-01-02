@@ -1,0 +1,33 @@
+# @package _global_
+# HunCRC's shuffled-label check (protocol §9): tests A, B(i) and B(ii) and the
+# verdict over the real 5-fold model, the 19 shuffled-label CVs and the
+# untrained heads, all on the train split (postprocessing/shuffled_labels.py).
+# Only HunCRC.
+defaults:
+  - /dataset@dataset: huncrc/embedded/mpp049
+  - /labels@labels: huncrc
+  - _self_
+
+embedding_model: ??? # e.g. prov-gigapath; every run must have the same
+uri: ${dataset.mlflow_uris.embeddings.${embedding_model}.train}
+cache_dir: ??? # HF Arrow copy of the train split's tables, tens of GB
+# YAML file of MLflow run IDs: real (fold -> train, predict), shuffled
+# (seed 0..18 -> fold -> train, predict) and heads (fold -> run)
+runs: ???
+# How far the stage's AUROC and AUPRC of a run's predictions on its labels may
+# lie from the validation its training logged at the checkpoint's epoch. Our
+# choice, not the protocol's: measured on a real-label run before the 95
+# shuffled runs, so it has no default.
+tolerance: ???
+normal: normal # coverage column; B(ii) is dysplasia against normal tiles
+min_tiles_per_class: 50 # per-slide AUROC enters the median at >= this, as evaluate
+
+metadata:
+  run_name: "Shuffled-label check ${embedding_model}"
+  description: "HunCRC shuffled-label check (protocol §9): tests A, B(i), B(ii) and the verdict"
+  hyperparams:
+    embedding_model: ${embedding_model}
+    runs: ${runs}
+    tolerance: ${tolerance}
+    normal: ${normal}
+    min_tiles_per_class: ${min_tiles_per_class}
