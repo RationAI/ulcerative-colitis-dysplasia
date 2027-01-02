@@ -243,6 +243,15 @@ def test_the_table_counts_the_cases_and_slides_of_every_stratum() -> None:
     }
 
 
+def test_the_strata_of_a_mixed_case_are_named_in_order() -> None:
+    # six of them: the order of a set of strings changes from run to run
+    slides = ["s1", "s2", "s3", "s4", "s5", "s6"]
+    table, _ = _case_replicates(
+        pd.Series(list("fbdace"), index=slides), pd.Series("ann", index=slides)
+    )
+    assert table.loc["positives", "n_cases_a+b+c+d+e+f"] == 1
+
+
 def test_a_stratum_with_one_case_has_no_spread_and_shows_its_count() -> None:
     cases = pd.Series({"s1": "ann", "s2": "ann", "s3": "bob", "s4": "kim"})
     strata = pd.Series(
