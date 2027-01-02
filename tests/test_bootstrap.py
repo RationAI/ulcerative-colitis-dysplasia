@@ -67,6 +67,48 @@ def test_the_draw_depends_on_the_seed_not_on_the_row_order() -> None:
     assert not a.equals(c)
 
 
+def _slide_draws(strata: pd.Series, n_resamples: int, seed: int) -> list[pd.Series]:
+    """The multiplicities of the slide bootstrap, written out on their own."""
+    slides = sorted(strata.index)
+    rng = np.random.default_rng(seed)
+    draws = [pd.Series(1, index=slides)]
+    for _ in range(n_resamples):
+        drawn: list[str] = []
+        for stratum in sorted(set(strata)):
+            group = [s for s in slides if strata[s] == stratum]
+            drawn += [group[i] for i in rng.choice(len(group), len(group))]
+        draws.append(pd.Series([drawn.count(s) for s in slides], index=slides))
+    return draws
+
+
+def test_the_slide_bootstrap_matches_a_written_out_draw_exactly() -> None:
+    draws = _slide_draws(STRATA, 200, seed=5)
+    seen: list[pd.Series] = []
+
+    def mean(counts: pd.Series) -> dict[str, float]:
+        seen.append(counts)
+        return _mean(counts)
+
+    result = bootstrap(STRATA, mean, n_resamples=200, seed=5)
+    assert len(seen) == len(draws) == 201
+    for got, expected in zip(seen, draws, strict=True):
+        pd.testing.assert_series_equal(got, expected)
+    values = [_mean(counts)["mean"] for counts in draws]
+    expected_table = pd.DataFrame(
+        {
+            "estimate": values[0],
+            "low": float(np.percentile(values[1:], 2.5)),
+            "high": float(np.percentile(values[1:], 97.5)),
+            "n_valid": 200,
+            "n_resamples": 200,
+            "n_positive": 3,
+            "n_safe": 2,
+        },
+        index=["mean"],
+    )
+    pd.testing.assert_frame_equal(result, expected_table, check_exact=True)
+
+
 def test_replicates_without_a_value_are_left_out_and_counted() -> None:
     def only_with_p1(counts: pd.Series) -> dict[str, float]:
         return {"p1": float(counts["p1"]) if counts["p1"] else np.nan}
