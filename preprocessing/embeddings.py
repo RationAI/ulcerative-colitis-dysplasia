@@ -1,10 +1,9 @@
 """Tile-embedding stage: crop each tiled region and run it through the embedding model.
 
 One stage for both cohorts; the model and its service come from the config
-(``+experiment/preprocessing/embeddings=<model>``). The rationai-sdk is pinned
-to the commit (same as the ulcerative-colitis repo) whose ``AsyncClient`` has
-``models.embed_image`` -- it follows redirects by default and takes
-``models_base_url``, so the per-model service is passed there.
+(``+experiment/preprocessing/embeddings=<model>``). The rationai-sdk
+``AsyncClient`` has ``models.embed_image`` -- it follows redirects by default
+and takes ``models_base_url``, so the per-model service is passed there.
 
     # job path
     uv run python -m preprocessing.embeddings +preprocessing=embeddings

@@ -12,19 +12,14 @@ if not MLFLOW_TOKEN:
     raise SystemExit("MLFLOW_TRACKING_PASSWORD is unset.")
 
 
-#: Virchow2 at every tiled level (~0.25 to ~2 mpp); prov-gigapath at 20x only.
-for mpp, model in (
-    ("mpp024", "virchow2"),
-    ("mpp049", "virchow2"),
-    ("mpp097", "virchow2"),
-    ("mpp194", "virchow2"),
-    ("mpp049", "prov-gigapath"),
-):
+#: Native pyramid levels of the TCIA_HunCRC slides (0.1213 um/px at level 0).
+for mpp in ("mpp024", "mpp049", "mpp097", "mpp194"):
     submit_job(
-        job_name=f"ulcerative-colitis-dysplasia-embeddings-huncrc-{model}-{mpp}",
-        username=...,
+        job_name=f"ulcerative-colitis-dysplasia-tiling-huncrc-{mpp}",
+        username="borisim",
+        image="cerit.io/rationai/base:3.0.0-cuda",
         public=False,
-        cpu=8,
+        cpu="8",
         memory="16Gi",
         shm="16Gi",
         script=[
@@ -37,9 +32,9 @@ for mpp, model in (
             ),
             "uv sync --frozen",
             (
-                "uv run python -m preprocessing.embeddings "
-                f"+dataset=huncrc/tiled_filtered/{mpp} "
-                f"+experiment/preprocessing/embeddings={model}"
+                "uv run python -m preprocessing.tiling "
+                "+dataset=huncrc/processed_w_masks "
+                f"+experiment/preprocessing/tiling/huncrc={mpp}"
             ),
         ],
         storage=[storage.secure.DATA, storage.secure.PROJECTS],

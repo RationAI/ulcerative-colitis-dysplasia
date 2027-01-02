@@ -1,7 +1,13 @@
 # @package _global_
 
+#: Fresh location so master-rerun outputs don't mix with the legacy IBD ones.
+output_dir: ${dataset.project_path}/master_rerun/epithelium_masks/raw
+#: Production model deployment (serves episeg-1), same as the embeddings.
+svc: http://rayservice-model-serve-svc.rationai-jobs-ns.svc.cluster.local:8000
+model: episeg-1
 max_concurrent: 1
-output_dir: ${dataset.project_path}/epithelium_masks/raw
+#: Seconds, per request and for the client connection (see epithelium_masks.py).
+request_timeout: 3000
 mlflow_artifact_path: "epithelium_masks"
 only_missing: true
 
