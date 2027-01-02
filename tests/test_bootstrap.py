@@ -1,4 +1,4 @@
-"""The slide bootstrap -- synthetic data only."""
+"""The bootstrap over slides and cases -- synthetic data and made-up names only."""
 
 import numpy as np
 import pandas as pd
@@ -160,3 +160,180 @@ def test_slide_metrics_bootstrap_over_resampled_slides() -> None:
     assert result.loc["mean_all", "estimate"] == full == pytest.approx(5 / 6)
     assert result.loc["mean_all", "low"] <= full <= result.loc["mean_all", "high"]
     assert result.loc["mean_all", "high"] == 1.0
+
+
+#: slide -> (case, stratum): two cases of each kind, and one with "other" alone
+CASE_SLIDES = {
+    "s01": ("kim", "negative"),
+    "s02": ("eva", "positive"),
+    "s03": ("kim", "negative"),
+    "s04": ("dan", "positive"),
+    "s05": ("bob", "negative"),
+    "s06": ("ann", "negative"),
+    "s07": ("ann", "positive"),
+    "s08": ("ann", "positive"),
+    "s09": ("leo", "positive"),
+    "s10": ("leo", "negative"),
+    "s11": ("max", "other"),
+    "s12": ("max", "other"),
+}
+CASES = pd.Series({slide: case for slide, (case, _) in CASE_SLIDES.items()})
+CASE_STRATA = pd.Series({slide: stratum for slide, (_, stratum) in CASE_SLIDES.items()})
+
+
+def _case_replicates(
+    strata: pd.Series, cases: pd.Series, n_resamples: int = 100
+) -> tuple[pd.DataFrame, list[pd.Series]]:
+    """The table, and the multiplicities of the slides in every replicate."""
+    seen: list[pd.Series] = []
+
+    def positives(counts: pd.Series) -> dict[str, float]:
+        seen.append(counts)
+        return {"positives": float(counts[strata[counts.index] == "positive"].sum())}
+
+    table = bootstrap(strata, positives, n_resamples=n_resamples, seed=3, cases=cases)
+    assert (seen[0] == 1).all()
+    return table, seen[1:]
+
+
+def test_all_slides_of_a_case_are_drawn_together() -> None:
+    _, replicates = _case_replicates(CASE_STRATA, CASES)
+    assert len(replicates) == 100
+    for counts in replicates:
+        assert counts.index.tolist() == sorted(CASE_SLIDES)
+        assert (counts.groupby(CASES).nunique() == 1).all()
+    # cases are drawn, not kept: one is missed, one comes twice
+    assert {0, 1, 2} == set(pd.concat(replicates))
+
+
+def test_cases_are_drawn_within_the_strata_they_contain() -> None:
+    _, replicates = _case_replicates(CASE_STRATA, CASES)
+    for counts in replicates:
+        drawn = counts.groupby(CASES).first()
+        assert drawn["kim"] + drawn["bob"] == 2  # negative slides only
+        assert drawn["eva"] + drawn["dan"] == 2  # positive slides only
+        assert drawn["ann"] + drawn["leo"] == 2  # both, in different numbers
+        assert drawn["max"] == 1
+
+
+def test_the_table_counts_the_cases_and_slides_of_every_stratum() -> None:
+    table, _ = _case_replicates(CASE_STRATA, CASES)
+    assert table.loc["positives"].drop(["estimate", "low", "high"]).to_dict() == {
+        "n_valid": 100,
+        "n_resamples": 100,
+        "n_negative": 5,
+        "n_other": 2,
+        "n_positive": 5,
+        "n_cases": 7,
+        "n_slides": 12,
+        "n_cases_negative": 2,
+        "n_slides_negative": 3,
+        "n_cases_negative+positive": 2,
+        "n_slides_negative+positive": 5,
+        "n_cases_other": 1,
+        "n_slides_other": 2,
+        "n_cases_positive": 2,
+        "n_slides_positive": 2,
+    }
+
+
+def test_a_stratum_with_one_case_has_no_spread_and_shows_its_count() -> None:
+    cases = pd.Series({"s1": "ann", "s2": "ann", "s3": "bob", "s4": "kim"})
+    strata = pd.Series(
+        {"s1": "positive", "s2": "positive", "s3": "negative", "s4": "negative"}
+    )
+    table, replicates = _case_replicates(strata, cases)
+    row = table.loc["positives"]
+    assert row["estimate"] == row["low"] == row["high"] == 2
+    assert row["n_cases_positive"] == 1 and row["n_slides_positive"] == 2
+    assert row["n_cases_negative"] == 2
+    assert {0, 1, 2} == {counts["s3"] for counts in replicates}
+
+
+def test_one_slide_per_case_is_exactly_the_slide_bootstrap() -> None:
+    # the names of the cases sort the other way round than their slides
+    cases = pd.Series({"p1": "e", "p2": "d", "p3": "c", "s1": "b", "s2": "a"})
+    seen: dict[bool, list[pd.Series]] = {False: [], True: []}
+
+    def table(by_case: bool) -> pd.DataFrame:
+        def statistic(counts: pd.Series) -> dict[str, float]:
+            seen[by_case].append(counts)
+            p1 = float(counts["p1"]) if counts["p1"] else np.nan
+            return {**_mean(counts), "p1": p1}
+
+        return bootstrap(
+            STRATA,
+            statistic,
+            n_resamples=200,
+            seed=5,
+            cases=cases if by_case else None,
+        )
+
+    slides, by_case = table(False), table(True)
+    pd.testing.assert_frame_equal(
+        by_case[slides.columns.tolist()], slides, check_exact=True
+    )
+    assert len(seen[True]) == len(seen[False]) == 201
+    for got, expected in zip(seen[True], seen[False], strict=True):
+        pd.testing.assert_series_equal(got, expected)
+    # without cases the table has no column about them
+    assert by_case.columns.difference(slides.columns).tolist() == [
+        "n_cases",
+        "n_cases_positive",
+        "n_cases_safe",
+        "n_slides",
+        "n_slides_positive",
+        "n_slides_safe",
+    ]
+
+
+def test_the_case_draw_does_not_depend_on_the_row_order() -> None:
+    table, replicates = _case_replicates(CASE_STRATA, CASES)
+    other, shuffled = _case_replicates(
+        CASE_STRATA.sample(frac=1, random_state=0), CASES.sample(frac=1, random_state=1)
+    )
+    pd.testing.assert_frame_equal(table, other)
+    for got, expected in zip(shuffled, replicates, strict=True):
+        pd.testing.assert_series_equal(got, expected)
+
+
+def test_a_slide_outside_the_strata_is_not_drawn() -> None:
+    table, replicates = _case_replicates(CASE_STRATA.drop("s07"), CASES)
+    assert all("s07" not in counts.index for counts in replicates)
+    # its case stays with the other two slides
+    assert table.loc["positives", "n_cases"] == 7
+    assert table.loc["positives", "n_slides_negative+positive"] == 4
+
+
+@pytest.mark.parametrize(
+    ("strata", "cases", "message"),
+    [
+        (CASE_STRATA, CASES.drop(["s01", "s09"]), "2 of 12 slides have no case"),
+        (
+            CASE_STRATA,
+            CASES.where(CASES.index != "s01"),
+            "1 of 12 slides have no case",
+        ),
+        (
+            CASE_STRATA.drop(["s11", "s12"]),
+            CASES,
+            "1 cases have no slide in the strata",
+        ),
+        (
+            CASE_STRATA,
+            pd.concat([CASES, CASES[["s01", "s02", "s02"]]]),
+            "2 slides repeated in the cases",
+        ),
+        (
+            pd.concat([CASE_STRATA, CASE_STRATA[["s01", "s02", "s02"]]]),
+            CASES,
+            "2 slides repeated in the strata",
+        ),
+    ],
+)
+def test_wrong_cases_are_refused_without_naming_them(
+    strata: pd.Series, cases: pd.Series, message: str
+) -> None:
+    # the whole message: it has counts only, no slide or case name
+    with pytest.raises(ValueError, match=rf"^{message}$"):
+        bootstrap(strata, lambda counts: {"x": 0.0}, n_resamples=1, seed=0, cases=cases)
