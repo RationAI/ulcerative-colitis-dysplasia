@@ -1,10 +1,12 @@
 """The IKEM cohort, from one option to the thresholds -- synthetic data, local MLflow."""
 
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
@@ -84,6 +86,25 @@ def test_the_cohort_changes_nothing_else(stage: str) -> None:
         return OmegaConf.to_container(config, resolve=True)
 
     assert rest("ikem") == rest("huncrc")
+
+
+# --- the job templates --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stage", ["train", "predict"])
+def test_the_ikem_jobs_stay_on_the_secure_cluster(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    kube_jobs = MagicMock()  # never the real one: it would submit the job
+    monkeypatch.setitem(sys.modules, "kube_jobs", kube_jobs)
+    runpy.run_path(str(REPO / f"scripts/ml/ikem/{stage}.py"))
+    (call,) = kube_jobs.submit_job.call_args_list
+    assert call.kwargs["public"] is False
+    assert call.kwargs["storage"] == [kube_jobs.storage.secure.PROJECTS]
+    *setup, command = call.kwargs["script"]
+    assert f"+experiment=ml/{stage}/" in command and "cohort=ikem" in command.split()
+    # a placeholder: the address is not known yet, and it is never the public one
+    assert [s for s in setup if "MLFLOW" in s] == ["export MLFLOW_TRACKING_URI='...'"]
 
 
 # --- end to end ---------------------------------------------------------------------
