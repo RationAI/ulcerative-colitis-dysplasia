@@ -1,11 +1,9 @@
-# One validation fold of the HunCRC train split (IBD-49). Train and val read the
+# One validation fold of a cohort's train split (IBD-49). Train and val read the
 # same split artifact: val holds the slides of val_fold, train all other slides.
-# The dataset config (from #13) lists the artifacts of every embedding model;
-# the experiment picks one with ml/embedding. test_final is listed there but
-# never read (ml/data/splits.py).
+# The experiment picks the cohort (cohort) and the embedding model (ml/embedding);
+# the dataset config (from #13) lists the artifacts of every model. test_final is
+# listed there but never read (ml/data/splits.py).
 defaults:
-  - /dataset@_global_.dataset: huncrc/embedded/mpp049
-  - /labels@_global_.labels: huncrc
   - predict: val_fold # or data/predict=test_preliminary
   - _self_
 

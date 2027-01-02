@@ -1,4 +1,4 @@
-"""The DataModule of one validation fold over HunCRC tile embeddings."""
+"""The DataModule of one validation fold over tile embeddings."""
 
 from collections.abc import Iterable
 from typing import Any

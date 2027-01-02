@@ -109,7 +109,9 @@ def _write_split(
 
 def _config(*overrides: str) -> DictConfig:
     with initialize_config_dir(config_dir=str(REPO / "configs"), version_base=None):
-        return compose("ml", overrides=["+data=huncrc_embeddings", *overrides])
+        return compose(
+            "ml", overrides=["+cohort=huncrc", "+data=embeddings", *overrides]
+        )
 
 
 def _data_module(
@@ -451,8 +453,9 @@ def test_no_training_config_names_test_final() -> None:
         *(REPO / "configs/data").rglob("*.yaml"),
         *(REPO / "configs/ml").rglob("*.yaml"),
         *(REPO / "configs/experiment/ml").rglob("*.yaml"),
-        REPO / "configs/labels/huncrc.yaml",
+        *(REPO / "configs/cohort").rglob("*.yaml"),
+        *(REPO / "configs/labels").rglob("*.yaml"),
     ]
-    assert len(files) >= 9
+    assert len(files) >= 12
     for f in files:  # comments may name it; to_yaml drops them
         assert "test_final" not in OmegaConf.to_yaml(OmegaConf.load(f)), f

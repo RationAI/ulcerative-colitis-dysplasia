@@ -10,7 +10,7 @@ defaults:
   - _self_
 
 metadata:
-  run_name: "HunCRC ${data.embedding_model} ${metadata.hyperparams.head} predict fold ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}"
+  run_name: "${dataset.cohort} ${data.embedding_model} ${metadata.hyperparams.head} predict fold ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}"
   description: >-
-    Tile predictions of the HunCRC ${metadata.hyperparams.head} classifier of
+    Tile predictions of the ${dataset.cohort} ${metadata.hyperparams.head} classifier of
     validation fold ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}.

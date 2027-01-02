@@ -1,12 +1,14 @@
 # @package _global_
-# One validation fold of HunCRC: python -m ml +experiment=ml/train/linear
+# One validation fold of one cohort: python -m ml +experiment=ml/train/linear
 #   data.train.val_fold=<0-4> data.train.cache_dir=<dir> data.num_workers=<n>
-# Another embedding model, with its size: ml/embedding=virchow2 (here and in
-# every experiment built on this one, predict and untrained included).
+# Another embedding model, with its size: ml/embedding=virchow2; another cohort,
+# with its dataset and label rules: cohort=ikem (both here and in every
+# experiment built on this one, predict and untrained included).
 defaults:
   - /ml/train
   - /ml/model@model: linear
-  - /data@data: huncrc_embeddings
+  - /cohort: huncrc
+  - /data@data: embeddings
   - /ml/embedding: prov-gigapath
   - _self_
 
@@ -18,9 +20,9 @@ data:
     cap_seed: 0
 
 metadata:
-  run_name: "HunCRC ${data.embedding_model} ${metadata.hyperparams.head} fold ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}"
+  run_name: "${dataset.cohort} ${data.embedding_model} ${metadata.hyperparams.head} fold ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}"
   description: >-
-    HunCRC tile classifier (${metadata.hyperparams.head} head) on frozen
+    ${dataset.cohort} tile classifier (${metadata.hyperparams.head} head) on frozen
     ${data.embedding_model} embeddings, validation fold
     ${data.train.val_fold}${shuffled_labels:${data.train.shuffle_seed}}.
   hyperparams:

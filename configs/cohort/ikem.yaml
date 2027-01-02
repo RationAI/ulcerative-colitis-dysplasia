@@ -1,0 +1,5 @@
+# @package _global_
+# As huncrc, for IKEM.
+defaults:
+  - /dataset@dataset: ikem/embedded/mpp052
+  - /labels@labels: ikem

@@ -1,0 +1,5 @@
+# @package _global_
+# A cohort: its tile dataset and its label rules, always set together.
+defaults:
+  - /dataset@dataset: huncrc/embedded/mpp049
+  - /labels@labels: huncrc

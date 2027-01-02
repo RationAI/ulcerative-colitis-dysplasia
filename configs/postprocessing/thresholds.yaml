@@ -3,8 +3,7 @@
 # (postprocessing/thresholds.py). The tile table and folds are those the
 # models were trained on: the train split of the embedding artifact.
 defaults:
-  - /dataset@dataset: huncrc/embedded/mpp049
-  - /labels@labels: huncrc
+  - /cohort: huncrc # or cohort=ikem; the cohort the models were trained on
   - _self_
 
 split: train # the validation folds; any other split is refused
@@ -15,5 +14,5 @@ cache_dir: ??? # HF Arrow copy of the split's tables, tens of GB
 predictions: ???
 
 metadata:
-  run_name: "Thresholds ${embedding_model}"
-  description: "Youden threshold of each fold model on its validation fold"
+  run_name: "Thresholds ${dataset.cohort} ${embedding_model}"
+  description: "Youden threshold of each ${dataset.cohort} fold model on its validation fold"
